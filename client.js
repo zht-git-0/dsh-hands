@@ -1257,6 +1257,12 @@ window.__ModuleLoader__.load({
           if (hit) return { hand, key: String(hit.key || savedKey), turnId: String(saved?.turnId || '') };
         }
 
+        // 用户显式选中了这个 hand，只是它还没有会话（例如无状态的 gemini）：
+        // 必须保留这个空列表，不能为了“找点东西显示”偷偷切回别的 hand。
+        if (!sessions.length && String(saved?.hand || '') === hand) {
+          return { hand, key: '', turnId: '' };
+        }
+
         if (!sessions.length) {
           for (const other of order.slice(1)) {
             const rows = await loadSessions(other);

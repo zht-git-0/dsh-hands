@@ -168,4 +168,63 @@ const t = (key) => key
   console.log('3) store 引用计数 ok')
 }
 
+// 4) 点 Gemini 后必须切到 gemini 内容；后续 agents 刷新不能回落到 agy
+{
+  const agents = [
+    { hand: 'agy', label: 'agy · copy', running: 0, queued: 0, today: 1, sessions: 1, lastAt: '2026-11-18T09:00:00.000Z', ok: false, bin: 'agy', version: '' },
+    { hand: 'codex', label: 'codex · planning', running: 0, queued: 0, today: 0, sessions: 0, lastAt: '', ok: false, bin: 'codex', version: '' },
+    { hand: 'claude', label: 'claude · architecture', running: 0, queued: 0, today: 0, sessions: 0, lastAt: '', ok: false, bin: 'claude', version: '' },
+    { hand: 'opencode', label: 'opencode · coding', running: 0, queued: 0, today: 0, sessions: 0, lastAt: '', ok: false, bin: 'opencode', version: '' },
+    { hand: 'gemini', label: 'gemini · summaries', running: 0, queued: 0, today: 0, sessions: 0, lastAt: '', ok: false, bin: 'gemini-api', version: '' },
+  ]
+  const sessions = {
+    agy: [{ key: 'agy/sid:old', hand: 'agy', name: 'agy-画面审稿', sessionKey: 'agy/agy-画面审稿', conversationId: 'old', turns: 1, today: 1, status: 'OK', ok: true, ms: 1, startedAt: '2026-11-18T08:00:00.000Z', lastAt: '2026-11-18T09:00:00.000Z', cwd: 'D:/agy', model: '', excerpt: 'agy', running: false, notStarted: false }],
+    gemini: [],
+  }
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url))
+    const hand = u.searchParams.get('hand') || ''
+    let body = null
+    if (u.pathname === '/dsh-hands/agents') body = { checkedAt: '2026-11-18T12:00:00.000Z', agents }
+    else if (u.pathname === '/dsh-hands/sessions') body = { hand, sessions: sessions[hand] || [] }
+    else if (u.pathname === '/dsh-hands/turns') body = { key: u.searchParams.get('key') || '', turns: [] }
+    if (!body) return { ok: false, status: 404, json: async () => ({}) }
+    return { ok: true, status: 200, json: async () => body }
+  }
+  const map = new Map()
+  const storage = {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: (key) => map.delete(key),
+  }
+  const store = mod.createHandsStore({ fetchImpl, storage })
+  await store.refreshAll()
+  assert.equal(store.getSnapshot().selection.hand, 'agy')
+
+  const firstTree = flatten(mod.HandsPage({ t, store }))
+  const geminiButton = firstTree.find(
+    (node) => node?.type === 'button' && String(node.props?.title || '').includes('gemini'),
+  )
+  assert.ok(geminiButton, '找到 Gemini 标签按钮')
+  geminiButton.props.onClick()
+  assert.equal(store.getSnapshot().selection.hand, 'gemini', '点击后选中 gemini')
+
+  // 模拟真实的 agents SSE/轮询刷新：空会话也不能把选中拨回 agy。
+  await store.refreshAll()
+  assert.equal(store.getSnapshot().selection.hand, 'gemini', 'agents 刷新后仍是 gemini')
+
+  const afterTree = flatten(mod.HandsPage({ t, store }))
+  const title = byClass(afterTree, 'dsh-hands-v2-colTitle')
+    .map((node) => textOf(flatten(node)))
+    .find((text) => text.trim()) || ''
+  assert.match(title, /Gemini/)
+  const listText = byClass(afterTree, 'dsh-hands-v2-sessions')
+    .map((node) => textOf(flatten(node)))
+    .join(' ')
+  assert.ok(!listText.includes('agy-画面审稿'), '内容区不能继续显示 agy 会话')
+  assert.ok(listText.includes('v2NoSessions'), 'gemini 空列表显示自己的空态')
+  store.stop()
+  console.log('4) Gemini 标签切换内容 ok')
+}
+
 console.log('ok')
