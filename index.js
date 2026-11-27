@@ -897,6 +897,80 @@ const DEFAULT_CODEX_BIN =
     ? path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe')
     : 'codex'
 
+// gemini-api：官方 google-gemini/gemini-api-cli，无状态单次调用。
+export const GEMINI_KEY_FILE = path.join(os.homedir(), '.dsh', 'secrets', 'gemini-key.txt')
+export const GEMINI_WRITE_UNSUPPORTED =
+  'gemini 是无状态单次调用，不支持读写文件；write:true 不可用。请改用 opencode / codex / claude。'
+const DEFAULT_GEMINI_BIN =
+  process.platform === 'win32'
+    ? path.join(os.homedir(), '.dsh', 'bin', 'gemini-api.exe')
+    : 'gemini-api'
+
+// 参数拼装保持纯函数：agentMode 默认开；只有显式 false 才关闭。
+export function buildGeminiArgs(prompt, { model = '', agentMode = true, dryRun = false } = {}) {
+  const argv = ['generate', String(prompt ?? '')]
+  if (agentMode !== false) argv.push('--agent-mode')
+  if (model) argv.push('--model', String(model))
+  if (dryRun) argv.push('--dry-run')
+  return argv
+}
+
+// key 优先级：环境变量 > ~/.dsh/secrets/gemini-key.txt。
+// 返回值只带来源和错误文本，绝不把 key 写进日志。
+export function resolveGeminiApiKey({
+  env = process.env,
+  file = GEMINI_KEY_FILE,
+  readFile = fs.readFileSync,
+} = {}) {
+  const fromEnv = String(env?.GEMINI_API_KEY || '').replace(/^\uFEFF/, '').trim()
+  if (fromEnv) return { key: fromEnv, source: 'env', error: '' }
+  try {
+    const fromFile = String(readFile(file, 'utf8')).replace(/^\uFEFF/, '').trim()
+    if (fromFile) return { key: fromFile, source: 'file', error: '' }
+    return {
+      key: '',
+      source: '',
+      error: `Gemini API key 为空：请设置环境变量 GEMINI_API_KEY，或把 key 写入 ${file}`,
+    }
+  } catch {
+    return {
+      key: '',
+      source: '',
+      error: `找不到 Gemini API key：请设置环境变量 GEMINI_API_KEY，或把 key 写入 ${file}`,
+    }
+  }
+}
+
+export function geminiChildEnv(baseEnv, key) {
+  const env = { ...(baseEnv || process.env) }
+  if (key) env.GEMINI_API_KEY = String(key)
+  return env
+}
+
+export function redactGeminiSecret(value, key) {
+  const text = String(value || '')
+  const secret = String(key || '')
+  return secret ? text.split(secret).join('[REDACTED]') : text
+}
+
+export function geminiFailureMessage(result, { bin = DEFAULT_GEMINI_BIN, timeoutSec = 900, key = '' } = {}) {
+  if (!result) return ''
+  const tail = redactGeminiSecret(result.stderr, key).trim().slice(-1200)
+  const suffix = tail ? `；stderr: ${tail}` : ''
+  if (result.timedOut) {
+    return `gemini-api 超时（${timeoutSec}s），已终止进程树${suffix}`
+  }
+  const code = Number(result.code)
+  if (code === 0) return ''
+  if (code === -1 && /ENOENT|not found|找不到|无法启动/i.test(tail)) {
+    return `找不到 gemini-api 二进制：${bin}。请先安装官方 gemini-api CLI，或用 geminiBin 指定路径${suffix}`
+  }
+  if (code === -1) {
+    return `gemini-api 无法启动（exit -1）${suffix || '；没有 stderr'}`
+  }
+  return `gemini-api 退出码 ${code}${suffix || '；没有 stderr'}`
+}
+
 // ── 异步回传：纯函数，单独导出给 acp/test-async.mjs 测 ──────────────────
 
 // 二进制会搬家：重装、升级、开机后目录没了（2026-11-18 实测：~/.local/bin 整个不见了）。
@@ -2397,7 +2471,7 @@ export function buildPanelDispatchState(records, asyncJobs = {}, running = [], {
 }
 
 export function apply(ctx, config = {}) {
-  // 四家的二进制：配置 > 本机常用安装位置 > 默认值，取第一个真实存在的。
+  // 五家的二进制：配置 > 本机常用安装位置 > 默认值，取第一个真实存在的。
   // 这样重装 / 目录被清之后不用改配置也能自己找回来。
   // 自动找二进制，开源版不写死任何本机路径：
   // 配置 > PATH 里的同名命令 > DSH 自带 node 目录 > 各家常见安装位置。
@@ -2435,6 +2509,12 @@ export function apply(ctx, config = {}) {
     NODE_DIR && path.join(NODE_DIR, 'opencode.cmd'),
     DEFAULT_OPENCODE_BIN,
   ])
+  const geminiBin = pickBin([
+    config.geminiBin,
+    'gemini-api',
+    process.platform === 'win32' ? 'gemini-api.exe' : '',
+    DEFAULT_GEMINI_BIN,
+  ])
   const defaultTimeout = Number(config.timeoutSec) || 900
   // 会话守卫（sameCwd / assertFreshName / resolveSession / sameDirSessionsText 等）
   // 全部 hoist 到模块顶层（下面定义）：测试可以直接 import 这些纯逻辑，不用进 apply。
@@ -2446,7 +2526,7 @@ export function apply(ctx, config = {}) {
       : Number(args?.timeoutSec) || defaultTimeout
   // 默认跳过权限确认（发布版行为）；要收紧就在配置里写 skipPermissions: false
   const skipPermissions = config.skipPermissions !== false
-  // ACP 开关（第 6 步）：默认空 = 四家全走 CLI，和以前完全一样。
+  // ACP 开关（第 6 步）：默认空 = 全部走 CLI；gemini 无 ACP 协议，永远走 CLI。
   // 填 ['opencode'] 就让 opencode 走 ACP runner，其余照旧；一家一家切，出事删掉这个配置即可回退。
   const acpHands = new Set(
     (Array.isArray(config.acpHands) ? config.acpHands : String(config.acpHands || '').split(','))
@@ -2454,9 +2534,9 @@ export function apply(ctx, config = {}) {
       .filter(Boolean),
   )
   const useAcp = (hand) => acpHands.has(String(hand || '').toLowerCase())
-  // /health 的四家探测：30s 缓存 + in-flight 合并，别让并发请求同时起四份进程。
+  // /health 的五家探测：30s 缓存 + in-flight 合并，别让并发请求同时起五份进程。
   const healthCache = withHealthCache(
-    () => healthPayload({ agy: bin, codex: codexBin, claude: claudeBin, opencode: opencodeBin }),
+    () => healthPayload({ agy: bin, codex: codexBin, claude: claudeBin, opencode: opencodeBin, gemini: geminiBin }),
     { ttlMs: HEALTH_TTL_MS },
   )
 
@@ -3221,7 +3301,7 @@ export function apply(ctx, config = {}) {
   }
 
   // ── 并发闸门：同时最多跑 N 个异步活，多的排队（先进先出） ──────────────
-  // 四个手下同时起进程会把机器压死（每个都是独立 CLI，还带自己的模型会话）。
+  // 五个手下同时起进程会把机器压死（每个都是独立 CLI，还带自己的模型会话）。
   // 同步调用不受限：那是调用方自己愿意等的。
   const asyncQueue = createAsyncQueue(config.maxAsync)
   // 第二参数 key：异步任务传 jobId，/dsh-hands/cancel 就拿它去 asyncQueue.cancel
@@ -4479,7 +4559,7 @@ export function apply(ctx, config = {}) {
               }
             }
 
-            // /health：四家并行探，30s 缓存，并发共享同一次探测；失败也回 200。
+            // /health：五家并行探，30s 缓存，并发共享同一次探测；失败也回 200。
             if (u.pathname === '/dsh-hands/health') {
               try {
                 return send(200, await healthCache())
@@ -5398,8 +5478,9 @@ export function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'hands_status',
     description:
-      'Report whether the four hands are usable right now: agy (copywriting), codex (planning), claude (architecture) ' +
-      'and opencode (coding). Returns each binary path, version line, and a quick runnability probe.',
+      'Report whether the five hands are usable right now: agy (copywriting), codex (planning), claude (architecture), ' +
+      'opencode (coding) and gemini (stateless summaries/translation/classification). Returns each binary path, ' +
+      'version line, and a quick runnability probe.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: {
       schema: { type: 'object', properties: { text: { type: 'string' } } },
@@ -5415,13 +5496,17 @@ export function apply(ctx, config = {}) {
         const line = String(r.stdout || r.stderr || '').split('\n').find((x) => x.trim()) || ''
         return `${label}: ${line.trim().slice(0, 80)}`
       }
+      const keyInfo = resolveGeminiApiKey()
       const lines = [
         await probe('agy      文案', bin, ['--version']),
         await probe('codex    规划', codexBin, ['--version']),
         await probe('claude   架构', claudeBin, ['--version']),
         await probe('opencode 写码', opencodeBin, ['--version']),
+        await probe('gemini   摘要', geminiBin, ['--version']),
+        `gemini key: ${keyInfo.key ? keyInfo.source : 'missing'}`,
       ]
-      lines.push('四个默认都只读；要改文件必须在调用时显式要（write: true / sandbox / auto）')
+      lines.push('前四家默认只读；要改文件必须在调用时显式要（write: true / sandbox / auto）')
+      lines.push('gemini 是无状态单次调用，不支持 session，也不支持读写文件（write:true 会报错）')
       return { text: lines.join(String.fromCharCode(10)) }
     },
   })
@@ -5962,13 +6047,200 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  // ── 统一调度入口：一个工具管四个手下 ─────────────────────────────────────
+  // ── gemini（官方 gemini-api CLI）：无状态、无工具、不能读写文件 ─────────────
+  // 适合作摘要、翻译、分类、审稿、批量润色、建议。没有会话记忆，
+  // 因此不接 session/index；write:true 必须显式拒绝，不能假装能写。
+  const executeGemini = async (rawArgs = {}, exec, { tool = 'gemini_run' } = {}) => {
+    const args = rawArgs || {}
+    const prompt = String(args.prompt ?? '')
+    if (!prompt.trim()) throw new Error('prompt is required')
+    if (args.write === true) throw new Error(GEMINI_WRITE_UNSUPPORTED)
+    if (args.session) throw new Error('gemini 是无状态单次调用，不支持 session；请直接用 prompt 描述完整任务。')
+    const model = String(args.model || '')
+    const agentMode = args.agentMode !== false
+    const runCwd = resolveRunCwd(args, exec)
+    const timeoutSec = effTimeout(args)
+    let run = null
+    let forcedDispatchId = ''
+
+    const perform = async () => {
+      if (!run) {
+        run = startDispatch({
+          id: forcedDispatchId || undefined,
+          hand: 'gemini',
+          tool,
+          prompt,
+          write: false,
+          session: '',
+          conversationId: '',
+          cwd: runCwd,
+          model,
+        })
+      }
+      const keyInfo = resolveGeminiApiKey()
+      if (!keyInfo.key) {
+        finishDispatch(run, {
+          status: 'ERROR',
+          ok: false,
+          excerpt: keyInfo.error,
+          error: keyInfo.error,
+        })
+        return clean({
+          status: 'ERROR',
+          hand: 'gemini',
+          response: keyInfo.error,
+          exitCode: null,
+          ms: 0,
+          agentMode,
+          error: keyInfo.error,
+        })
+      }
+
+      const result = await runProcess(geminiBin, buildGeminiArgs(prompt, { model, agentMode }), {
+        cwd: runCwd,
+        timeoutSec,
+        env: geminiChildEnv(process.env, keyInfo.key),
+        onChunk: run.push,
+        onSpawn: (child) => trackProc(run.id, child, run),
+      })
+      result.cancelled = !!run.cancelled
+      const raw = redactGeminiSecret(String(result.stdout ?? ''), keyInfo.key).trim()
+      const err = redactGeminiSecret(String(result.stderr ?? ''), keyInfo.key).trim()
+      const failure = geminiFailureMessage(result, { bin: geminiBin, timeoutSec, key: keyInfo.key })
+      const verdict = outcome(result)
+      const status = run.cancelled ? 'CANCELLED' : verdict.status
+      const response = run.cancelled
+        ? raw || 'cancelled'
+        : status === 'OK'
+          ? raw
+          : [failure, raw].filter(Boolean).join(String.fromCharCode(10, 10))
+      const error = run.cancelled ? 'cancelled' : failure
+      finishDispatch(run, {
+        status,
+        ok: status === 'OK',
+        ms: result.ms,
+        exitCode: result.code,
+        excerpt: response,
+        error,
+      })
+      return clean({
+        status,
+        hand: 'gemini',
+        response,
+        exitCode: result.code,
+        ms: result.ms,
+        agentMode,
+        keySource: keyInfo.source,
+        stderr: err || undefined,
+        error: error || undefined,
+      })
+    }
+
+    if (args.async === true) {
+      const jobId = crypto.randomUUID()
+      forcedDispatchId = jobId
+      const job = {
+        id: jobId,
+        dispatchId: jobId,
+        hand: 'gemini',
+        tool,
+        sessionId: sessionIdFromExec(exec),
+        session: '',
+        conversationId: '',
+        sessionKey: sessionKeyOf('gemini', '', Date.now(), jobId),
+        cwd: runCwd,
+        model,
+        prompt,
+        startedAt: Date.now(),
+        delivery: 'pending',
+      }
+      const placement = startAsyncJob(exec, job, perform, (value) => ({
+        status: value.status,
+        ms: value.ms,
+        exitCode: value.exitCode ?? null,
+        excerpt: value.response,
+        error: value.status === 'OK' || value.status === 'CANCELLED' ? '' : String(value.response || '').slice(0, 400),
+        jobFile: path.join(JOBS_DIR, `${job.id}.txt`),
+      }))
+      return clean({
+        status: placement.status,
+        hand: 'gemini',
+        jobId: job.id,
+        sessionId: job.sessionId,
+        queued: placement.status === 'QUEUED',
+        queuePosition: placement.queuePosition,
+        queueLimit: placement.queueLimit,
+        note: asyncDispatchNote(placement.status, placement.queuePosition),
+        queue: { ...asyncQueueStats(), session: sessionQueue.stats() },
+      })
+    }
+
+    return perform()
+  }
+
+  ctx.tools.register({
+    name: 'gemini_run',
+    description:
+      'Run one stateless Gemini API call through the official `gemini-api` CLI and return plain text. ' +
+      'Use it for summaries, translation, classification, review, batch polishing, or suggestions. ' +
+      'It has no session memory, no tools, and cannot read or write files; `write:true` is rejected.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'The complete prompt. Gemini has no session memory, so include all needed context.' },
+        model: { type: 'string', description: 'Model id override, e.g. "gemini-4-hydrogen". Omit for the CLI default.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        async: {
+          type: 'boolean',
+          description:
+            'true = 派完立刻返回 jobId；跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+        },
+        agentMode: {
+          type: 'boolean',
+          description: 'Pass --agent-mode to gemini-api (structured errors + TOON output). Default true.',
+        },
+        write: {
+          type: 'boolean',
+          description: 'Unsupported. gemini is stateless and cannot read/write files; true returns a clear error.',
+        },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string' },
+          hand: { type: 'string' },
+          response: { type: 'string' },
+          exitCode: { type: 'number' },
+          ms: { type: 'number' },
+          agentMode: { type: 'boolean' },
+          keySource: { type: 'string' },
+          stderr: { type: 'string' },
+          error: { type: 'string' },
+          jobId: { type: 'string' },
+          queued: { type: 'boolean' },
+          queuePosition: { type: 'number' },
+          queueLimit: { type: 'number' },
+          queue: { type: 'object' },
+        },
+      },
+      render: (_args, value) => asText(value),
+    },
+    async execute(args, exec) {
+      return executeGemini(args, exec, { tool: 'gemini_run' })
+    },
+  })
+
+  // ── 统一调度入口：一个工具管五个手下 ─────────────────────────────────────
   //
-  // 为什么要有它：四个手下的参数不一样（agy 用 mode、codex 用 sandbox、
-  // claude 用 permissionMode、opencode 用 auto），每次调用都要先想"这个手下
+  // 为什么要有它：五个手下的参数不一样（agy 用 mode、codex 用 sandbox、
+  // claude 用 permissionMode、opencode 用 auto、gemini 用 agentMode），每次调用都要先想"这个手下
   // 那个字段叫什么"。所以再开一个入口，只管回答两件事：派给谁、要不要让它改文件。
   //
-  // 下面四个 hands_* 的细节参数还在，需要精调时用那些。
+  // 下面各家 hands_* 的细节参数还在，需要精调时用那些。
 
   const HANDS = {
     agy: {
@@ -6040,11 +6312,24 @@ export function apply(ctx, config = {}) {
       index: () => path.join(os.homedir(), '.dsh', 'opencode-sessions.json'),
       pick: (raw) => collectOpencode(raw).sessionId || null,
     },
+    gemini: {
+      label: 'gemini（摘要/翻译/分类）',
+      bin: () => geminiBin,
+      build: (prompt, opts) => {
+        if (opts?.write) throw new Error(GEMINI_WRITE_UNSUPPORTED)
+        return buildGeminiArgs(prompt, { model: opts?.model || '', agentMode: opts?.agentMode !== false })
+      },
+      index: () => path.join(os.homedir(), '.dsh', 'gemini-sessions.json'),
+      pick: () => null,
+      stateless: true,
+      supportsWrite: false,
+    },
   }
 
   // 从各家五花八门的输出里抠出「答复正文」
   function extractAnswer(to, raw) {
     const text = String(raw || '')
+    if (to === 'gemini') return text.trim()
     if (to === 'agy') {
       const answer = collectAgy(text)?.response
       if (answer) return String(answer)
@@ -6200,7 +6485,7 @@ export function apply(ctx, config = {}) {
     parameters: {
       type: 'object',
       properties: {
-        hand: { type: 'string', description: 'Hand name: opencode / codex / claude / agy. ("to" is accepted as an alias.)' },
+        hand: { type: 'string', description: 'Hand name: opencode / codex / claude / agy. gemini is stateless and needs no ticket. ("to" is accepted as an alias.)' },
         to: { type: 'string', description: 'Alias of hand (hands_run style).' },
         cwd: { type: 'string', description: 'Directory where the other sessions live. Omit to use this session directory.' },
         name: { type: 'string', description: 'The exact session name the new session should take.' },
@@ -6231,6 +6516,7 @@ export function apply(ctx, config = {}) {
       const hand = String(args?.hand || args?.to || '').trim()
       if (!HANDS[hand]) throw new Error(`to 只能是 ${Object.keys(HANDS).join(' / ')}`)
       const handDef = HANDS[hand]
+      if (handDef.stateless) throw new Error(`${hand} 是无状态单次调用，没有会话，不需要新建会话票据。`)
       return issueSessionTicket(
         {
           ...args,
@@ -6247,19 +6533,23 @@ export function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'hands_run',
     description:
-      'Dispatch one turn to any of the four hands by name. `to`: agy (copywriting) / codex (planning, review) / ' +
-      'claude (architecture planning) / opencode (writing code). The only switch you need besides `to` and `prompt`: ' +
-      '`write` — false (default) means read-only reasoning, true lets it modify files. ' +
-      'Pass `session` to keep a name → conversation, exactly like the per-hand tools.',
+      'Dispatch one turn to any of the five hands by name. `to`: agy (copywriting) / codex (planning, review) / ' +
+      'claude (architecture planning) / opencode (writing code) / gemini (stateless summaries, translation, classification). ' +
+      'The only switch you need besides `to` and `prompt`: `write` — false (default) means read-only reasoning, true lets it modify files. ' +
+      'gemini is stateless and rejects `write:true` and `session`.',
     parameters: {
       type: 'object',
       properties: {
-        to: { type: 'string', enum: ['agy', 'codex', 'claude', 'opencode'], description: 'Which hand.' },
+        to: { type: 'string', enum: ['agy', 'codex', 'claude', 'opencode', 'gemini'], description: 'Which hand.' },
         prompt: { type: 'string', description: 'The complete brief.' },
         cwd: { type: 'string', description: 'Working directory. Omit to inherit the current session directory.' },
-        session: { type: 'string', description: 'Stable name for this line of work; the same name resumes the same conversation.' },
-        write: { type: 'boolean', description: 'Allow file edits. Default false (read-only).' },
-        model: { type: 'string', description: 'Model override where supported (codex / claude).' },
+        session: { type: 'string', description: 'Stable name for this line of work; unsupported by gemini.' },
+        write: { type: 'boolean', description: 'Allow file edits. Default false; gemini rejects true.' },
+        model: { type: 'string', description: 'Model override where supported (codex / claude / gemini).' },
+        agentMode: {
+          type: 'boolean',
+          description: 'gemini only: pass --agent-mode. Default true; other hands ignore it.',
+        },
         provider: {
           type: 'string',
           description:
@@ -6302,6 +6592,10 @@ export function apply(ctx, config = {}) {
           queuePosition: { type: 'number' },
           queueLimit: { type: 'number' },
           queue: { type: 'object' },
+          agentMode: { type: 'boolean' },
+          keySource: { type: 'string' },
+          stderr: { type: 'string' },
+          error: { type: 'string' },
         },
       },
       render: (_args, value) => asText(value),
@@ -6312,6 +6606,9 @@ export function apply(ctx, config = {}) {
       if (!hand) throw new Error(`to 只能是 ${Object.keys(HANDS).join(' / ')}`)
       const prompt = String(args?.prompt ?? '')
       if (!prompt.trim()) throw new Error('prompt is required')
+      if (to === 'gemini') {
+        return executeGemini({ ...args, prompt }, ctx, { tool: 'hands_run' })
+      }
 
       const idxFile = hand.index()
       const index = readHandSessionIndex(to)

@@ -1,6 +1,6 @@
 ---
 name: dsh-hands
-description: 把活派给别的 agent（claude / codex / agy / opencode）时读这个。核心设计：专业的事交给专业的人——调度方只拆活、派活、验收，不亲自下场写代码/查日志。包含异步派活的正确姿势（派完立刻返回、跑完自动回传）、四个手怎么选和各自的价格、任务书怎么写、以及验收子代理产出的四道关卡。只要你要调用 claude_run / codex_run / agy_run / opencode_run / hands_run，或者要「派活出去等结果」，就先读它。
+description: 把活派给别的 agent（claude / codex / agy / opencode / gemini）时读这个。核心设计：专业的事交给专业的人——调度方只拆活、派活、验收，不亲自下场写代码/查日志。包含异步派活的正确姿势（派完立刻返回、跑完自动回传）、五个手怎么选和各自的价格、任务书怎么写、以及验收子代理产出的四道关卡。只要你要调用 claude_run / codex_run / agy_run / opencode_run / gemini_run / hands_run，或者要「派活出去等结果」，就先读它。
 metadata:
   version: "1.4.0"
   date: "2026-11-23"
@@ -12,13 +12,13 @@ metadata:
 >
 > 你的价值不在于亲手写代码，而在于：
 > 1. **拆**：把活拆成一个个能独立交代清楚的任务；
-> 2. **派**：把每个任务交给最合适的手（写代码 opencode、规划/评审 codex、架构 claude、文案 agy）；
+> 2. **派**：把每个任务交给最合适的手（写代码 opencode、规划/评审 codex、架构 claude、文案 agy、无状态文本处理 gemini）；
 > 3. **验收**：看结果、跑测试、挑毛病，不合格就打回去重做。
 >
 > 自己下场读 diff、翻日志、改文件，短期看是"快"，长期是浪费你自己、也浪费手下的上下文。
 > 只有当手下全挂了、或者任务小到不值得派（一句话能说完的查询），才自己动手。
 
-四个手下，各是一个独立的 CLI agent。我是调度方，不是他们的执行者。
+五个手下，各是一个独立的 CLI agent。我是调度方，不是他们的执行者。
 
 ## 铁律：长活一律异步，异步一律先起子代理
 
@@ -35,7 +35,7 @@ metadata:
 
 什么时候可以同步：任务小到几十秒（问一句、看一眼），或者我明确就是要等这个结果才能往下走。
 
-## 四个手怎么选
+## 五个手怎么选
 
 | 手 | 干什么 | 价格 | 备注 |
 |---|---|---|---|
@@ -43,8 +43,11 @@ metadata:
 | `agy_run` | 写文案、出稿 | 便宜 | 用 `--mode` 控制 |
 | `codex_run` | 规划、代码审查 | 中 | sandbox 在**建会话时**定死，resume 改不了 |
 | `claude_run` | 架构设计、复杂推理 | **贵，一次至少 $0.05**（系统提示就两百 K） | **必须显式传 model**（如 `model: 'sonnet'`），不传会走 CLI 默认，可能直接上 opus |
+| `gemini_run` | 摘要、翻译、分类、审稿、批量润色、建议 | 低 | **无状态单次调用**：没有 session、没有工具、不能读写文件；`write:true` 会被拒绝 |
 
-价格差三个数量级。日常干活走 opencode / agy；**架构设计/评审优先 codex**（便宜，够用），claude 只在真正需要长上下文推理时才上。
+价格差三个数量级。日常干活走 opencode / agy；**架构设计/评审优先 codex**（便宜，够用），claude 只在真正需要长上下文推理时才上。摘要、翻译、分类这类无状态文本活走 gemini。
+
+gemini 的 key 优先取环境变量 `GEMINI_API_KEY`，否则读 `~/.dsh/secrets/gemini-key.txt`；不传 session，也不能写文件。
 
 **别跑 `acp/four-agents.mjs` 这类探活脚本**：它每跑一次就真起一轮 sonnet 会话（一句「收到」≈ $0.05），面板里会堆一串「未命名」。健康检查看 `/dsh-hands/health` 就够，那个只跑 `--version`。
 
@@ -135,7 +138,7 @@ agy 默认走官方（免费的 gemini-3.8-flash）。要切第三方（如 znbc
 ## 踩过的坑
 
 1. **二进制会搬家**。2026-11-18 开机后 `~/.local/bin` 整个没了，`claude_run` 直接 ENOENT。
-   现在按「配置 → 本机常用位置 → 默认值」顺序找第一个存在的；`/dsh-hands/health` 能看四家路径和版本。
+   现在按「配置 → 本机常用位置 → 默认值」顺序找第一个存在的；`/dsh-hands/health` 能看五家路径和版本。
 2. **claude 不传 model 会走默认**，默认可能是 opus，一次两百 K 缓存读，很贵。
 3. **codex 的 sandbox 是建会话时定死的**，`codex exec resume` 没有 `-s` 参数，给错了就把 `~/.dsh/codex-sessions.json` 里那个名字删掉重开。
 4. **spawn 必须显式关 stdin**，codex 在非 TTY 下会等 stdin EOF 一直挂着。

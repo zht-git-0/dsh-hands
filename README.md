@@ -1,6 +1,6 @@
 # dsh-hands
 
-把本机四个命令行智能体接成 DSH 工具，并在**对话窗口右侧边栏**提供「手下任务」实时看板：派活内容、对面正在说的话、成没成、跑了多久，都在里面。插件只负责把四个 CLI 接进来：装好 CLI 并登录，它自己探测二进制；没有安装向导。
+把本机五个命令行智能体接成 DSH 工具，并在**对话窗口右侧边栏**提供「手下任务」实时看板：派活内容、对面正在说的话、成没成、跑了多久，都在里面。插件只负责把五个 CLI 接进来：装好 CLI 并登录，它自己探测二进制；没有安装向导。
 
 | 手下 | 干什么 | 工具 |
 |---|---|---|
@@ -8,10 +8,11 @@
 | `codex`（OpenAI Codex CLI） | 规划、评审（旗舰后） | `codex_run` |
 | `claude`（Claude Code） | 架构级规划、设计评审 | `claude_run` |
 | `opencode` | 脏活累活 | `opencode_run` |
+| `gemini`（官方 gemini-api CLI） | 摘要、翻译、分类、审稿、批量润色、建议；**无状态、无工具、不能读写文件** | `gemini_run` |
 | — | 探活 | `hands_status` |
 | 对话右侧边栏 → 手下任务 | 派活内容和对面**实时流式输出** | 可视化面板 |
 
-分工：**claude / codex 出方案 → opencode 落地 → 调用方验收**，agy 只管文案。
+分工：**claude / codex 出方案 → opencode 落地 → 调用方验收**，agy 只管文案，gemini 只做无状态文本处理。
 
 ## 装
 
@@ -32,7 +33,7 @@ plugin_manager install_bundle  target=<repo>
 
 ## 配置
 
-`cordis.patch.yml` 默认什么都不用填：四个 CLI 按「配置 → PATH → DSH 自带 node 目录 → 常见安装位置」自动探测。
+`cordis.patch.yml` 默认什么都不用填：五个 CLI 按「配置 → PATH → DSH 自带 node 目录 → 常见安装位置」自动探测。
 
 ```yaml
 - insert:
@@ -47,7 +48,7 @@ plugin_manager install_bundle  target=<repo>
         maxAsync: 3             # 全局同时最多跑几个异步任务（1–16）
         maxSessionQueue: 3      # 每个目标会话最多再排几个（1–16）
         permissionTimeoutMs: 60000  # ACP 要写文件时，面板授权弹窗等多久（超时按拒绝）
-        # 自动探测不到时再显式写：agyBin / codexBin / claudeBin / opencodeBin
+        # 自动探测不到时再显式写：agyBin / codexBin / claudeBin / opencodeBin / geminiBin
 ```
 
 路径用正斜杠，别写反斜杠（YAML 里的 `\U` 会被当成转义）。
@@ -90,25 +91,33 @@ codex_run(prompt="实现 scripts/x.mjs …，跑 node --test scripts/x.test.mjs"
 
 `sandbox` 默认 `read-only`，真让它改文件要显式给 `workspace-write`。
 
+**摘要 / 翻译 / 分类找 gemini**
+
+```
+gemini_run(prompt="把下面这段会议记录压缩成 5 条行动项…")
+```
+
+gemini 是官方 `gemini-api` 的无状态单次调用：**没有 session、没有工具、不能读写文件**。key 优先读 `GEMINI_API_KEY`，否则读 `~/.dsh/secrets/gemini-key.txt`。模型默认 `gemini-4-hydrogen`，可用 `model` 覆盖。
+
 
 ## 统一入口 hands_run
 
-四个手下的参数各不一样（agy 用 mode、codex 用 sandbox、claude 用 permissionMode、opencode 用 auto），
+五个手下的参数各不一样（agy 用 mode、codex 用 sandbox、claude 用 permissionMode、opencode 用 auto、gemini 用 agentMode），
 每次调用都要先想"这个手下那个字段叫什么"。所以再开了一个入口：
 
 ```
 hands_run(to="opencode", prompt="…", cwd="…", session="aigame", write=true)
 ```
 
-只需要回答两件事：**派给谁**、**要不要让它改文件**（`write`）。四个细节工具都还在，需要精调时用。
+只需要回答两件事：**派给谁**、**要不要让它改文件**（`write`）。五个细节工具都还在，需要精调时用。
 
-会话续接四家都支持。agy 现在优先从 `stream-json` 的 `result` 里拿 `conversation_id`，拿不到再退回它自己按 cwd 存的缓存。
+会话续接四家支持（gemini 无状态，不支持 session）。agy 现在优先从 `stream-json` 的 `result` 里拿 `conversation_id`，拿不到再退回它自己按 cwd 存的缓存。
 
 ## 右侧边栏：手下任务
 
 打开对话右侧边栏的「手下任务」（右侧栏引导页里也有入口），可以看到：
 
-- 派给了哪个手下（颜色区分 agy / codex / claude / opencode）
+- 派给了哪个手下（颜色区分 agy / codex / claude / opencode / gemini）
 - **你派活的内容**，以及**对面正在返回的实时输出**
 - 成没成（成功 / 失败 / 超时 / 进行中）和跑了多久
 - 配的是哪个 `session`、用哪个入口（`hands_run` 还是单个 `*_run`）、要不要写文件
@@ -151,12 +160,12 @@ hands_run(to="opencode", prompt="…", cwd="…", session="aigame", write=true)
 
 | 接口 | 说明 |
 |---|---|
-| `GET /agents` | 四个手下的状态、今日次数、会话数、最近时间 |
+| `GET /agents` | 五个手下的状态、今日次数、会话数、最近时间 |
 | `GET /sessions?hand=` | 会话列表（日志 ∪ 四个 `*-sessions.json`，含 NOT_STARTED） |
 | `GET /turns?key=&before=&limit=` | 某会话的轮次头（不含正文） |
 | `GET /turn?id=` | 单轮完整记录（含 output） |
 | `GET /turn?id=&from=N` | 正文增量：`{delta,next,eof}` |
-| `GET /health` | 四家并行探活 + 30s 缓存 |
+| `GET /health` | 五家并行探活 + 30s 缓存 |
 | `GET /stream?key=` | v2 SSE：`agents` / `sessions` / `turns` / `live` 四种事件 |
 | `POST /cancel` | `{id}`，`taskkill /T /F` 杀自己的进程树，状态记 `CANCELLED` |
 | `POST /rerun` | `{id,prompt?}`，从历史记录重放，后台跑、立刻回新 id |
@@ -165,7 +174,7 @@ hands_run(to="opencode", prompt="…", cwd="…", session="aigame", write=true)
 
 ### ACP 接入
 
-`acp/runner.mjs` 把四家统一成 ACP 客户端（`runAcpTask` / `createAcpSession`）：
+`acp/runner.mjs` 把四家统一成 ACP 客户端（`runAcpTask` / `createAcpSession`，gemini 无 ACP 协议）：
 
 - opencode：`opencode acp`（原生）
 - agy：`agy acp`（原生，必须 `session/set_model` 指定模型）
@@ -191,7 +200,7 @@ node acp/test-cancel.mjs        # 进程树击杀
 
 ## 异步派活（`async: true`）
 
-四个手下工具都能异步：传 `async: true` 就**立刻**返回 `{status:'RUNNING'|'QUEUED', jobId, sessionId, queuePosition}`，
+五个手下工具都能异步：传 `async: true` 就**立刻**返回 `{status:'RUNNING'|'QUEUED', jobId, sessionId, queuePosition}`，
 这一轮不用等；它跑完由插件把结果投回调用方会话（`agent.followup`，`source.kind = 'plugin:hands'`）。
 同一目标会话已有任务在跑时，新任务如实返回 `QUEUED` 和「前面还有 N 个」，不会假装开跑。
 
@@ -246,7 +255,7 @@ node acp/test-cancel.mjs        # 进程树击杀
 - **超时时只能拿到部分输出**，没有"卡在哪一步"的信息。要靠 `timeoutSec` 给足；右侧栏会保留超时前收到的最后一段。
 - **实时输出有上限**：内存里每次派发最多留 20 万字符，落盘只留最后 2 万字符，供右侧栏历史详情使用。
 - **顶层面板依赖 `layout` 服务**（`main` 槽 + `sidebar.panellist`）；太旧的 DSH 没有它时面板不注册，也不报错。
-- 四个工具的 schema 都常驻在上下文里，每个 description 都在吃 token。细节该往 README 挪。
+- 五个工具的 schema 都常驻在上下文里，每个 description 都在吃 token。细节该往 README 挪。
 
 ## 两个坑（踩过）
 

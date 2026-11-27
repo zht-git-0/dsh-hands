@@ -1,5 +1,5 @@
-# dsh-hands 的插件清单。四个 CLI 默认自动探测（PATH / DSH node 目录 / 常见安装位置），
-# 找不到再在这里显式写路径：agyBin / codexBin / claudeBin / opencodeBin。
+# dsh-hands 的插件清单。五个 CLI 默认自动探测（PATH / DSH node 目录 / 常见安装位置），
+# 找不到再在这里显式写路径：agyBin / codexBin / claudeBin / opencodeBin / geminiBin。
 - insert:
     - id: hands
       name: 'dsh-hands'

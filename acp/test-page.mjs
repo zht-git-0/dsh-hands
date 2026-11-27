@@ -93,9 +93,9 @@ const t = (key) => key
   console.log('1) 侧边栏图标 ok')
 }
 
-// 1.5) 各家的图形标：四个手都有，未知的手退回字母
+// 1.5) 各家的图形标：五个手都有，未知的手退回字母
 {
-  for (const hand of ['claude', 'codex', 'agy', 'opencode']) {
+  for (const hand of ['claude', 'codex', 'agy', 'opencode', 'gemini']) {
     const icon = mod.HandIcon({ hand, size: 18 })
     assert.ok(icon.type === 'svg' || icon.type === 'img', `${hand} 有图标节点`)
     if (icon.type === 'img') assert.ok(String(icon.props.src).startsWith('data:image/'), `${hand} 用内联 data URI`)
@@ -110,7 +110,8 @@ const t = (key) => key
   }
   assert.equal(mod.HandIcon({ hand: 'mystery' }).type, 'span', '不认识的手退回字母')
   assert.ok(mod.HAND_ICON_PATHS.claude.length >= 4, 'claude 是星芒（多条线）')
-  assert.equal(Object.keys(mod.HAND_BRAND_PATHS).length, 4, '四家都有品牌 mark')
+  assert.equal(Object.keys(mod.HAND_BRAND_PATHS).length, 4, '四家官方品牌 mark')
+  assert.ok(mod.HAND_ICON_PATHS.gemini.length >= 2, 'gemini 有四角星图标')
   console.log('1.5) 各家图标 ok')
 }
 

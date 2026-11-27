@@ -129,6 +129,7 @@ window.__ModuleLoader__.load({
       handCodex: 'codex · planning',
       handClaude: 'claude · architecture',
       handOpencode: 'opencode · coding',
+      handGemini: 'gemini · summaries',
     };
 
     const zh = {
@@ -233,6 +234,7 @@ window.__ModuleLoader__.load({
       handCodex: 'codex · 规划',
       handClaude: 'claude · 架构',
       handOpencode: 'opencode · 写码',
+      handGemini: 'gemini · 摘要/翻译',
     };
 
     // MarkdownText 在流式时会缓存 labels 的引用；按语言返回固定对象，避免每个字重建解析器。
@@ -265,6 +267,7 @@ window.__ModuleLoader__.load({
       codex: 'var(--dsw-alias-state-business-primary)',
       claude: 'var(--dsw-alias-state-warn-primary)',
       opencode: 'var(--dsw-alias-state-success-primary)',
+      gemini: 'color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,var(--dsw-alias-brand-primary))',
     };
     const TONE_COLOR = {
       ok: 'var(--dsw-alias-state-success-primary)',
@@ -280,6 +283,7 @@ window.__ModuleLoader__.load({
       if (hand === 'codex') return t('handCodex');
       if (hand === 'claude') return t('handClaude');
       if (hand === 'opencode') return t('handOpencode');
+      if (hand === 'gemini') return t('handGemini');
       return hand || '—';
     }
 
@@ -2787,13 +2791,14 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(store.subscribe, read, read);
     }
 
-    // 图标里只放两个字母，四家一人一种底色（和 HAND_COLOR 同一套 token）。
+    // 图标里只放两个字母，五家一人一种底色（和 HAND_COLOR 同一套 token）。
     function handShort(hand) {
       const key = String(hand || '').toLowerCase();
       if (key === 'agy') return 'AG';
       if (key === 'codex') return 'CD';
       if (key === 'claude') return 'CL';
       if (key === 'opencode') return 'OC';
+      if (key === 'gemini') return 'GM';
       return key.slice(0, 2).toUpperCase() || '—';
     }
 
@@ -2818,6 +2823,8 @@ window.__ModuleLoader__.load({
       agy: ['M12 2.6c2.6 3 3.9 6.6 3.9 9.6H8.1c0-3 1.3-6.6 3.9-9.6z', 'M8.1 12.2L5.2 16l2.9-.6', 'M15.9 12.2L18.8 16l-2.9-.6', 'M12 14.6v6.8'],
       // opencode：终端提示符
       opencode: ['M3.2 5.2h17.6v13.6H3.2z', 'M7.2 10l2.8 2.4-2.8 2.4', 'M12.4 14.8h4.4'],
+      // Gemini：四角星
+      gemini: ['M12 2.2l1.9 6.1L20 10l-6.1 1.7L12 18l-1.9-6.3L4 10l6.1-1.7z', 'M19 16.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z'],
     };
 
     // 真图标：Google / OpenAI / Anthropic / OpenCode 的官方 mark（单色）。
@@ -2887,7 +2894,7 @@ window.__ModuleLoader__.load({
 
     // agent 卡片主标题：服务端 label 形如「agy（文案）」，去掉括号里的注解只留名字。
     // 手下展示名：爸爸 2026-11-21 定的，agy 用全名，其余首字母大写。
-    const HAND_DISPLAY = { agy: 'Antigravity', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' };
+    const HAND_DISPLAY = { agy: 'Antigravity', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini' };
 
     function handTitle(agent) {
       const hand = String(agent?.hand || '').toLowerCase();
