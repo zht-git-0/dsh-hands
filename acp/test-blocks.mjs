@@ -1,7 +1,7 @@
 // 气泡分块（思维链/正文/工具）测试：node acp/test-blocks.mjs
 // 只测 stream.js 的纯函数：喂代表性的 CLI JSONL，看 blocks 分得对不对、失败有没有回落。
 import assert from 'node:assert/strict'
-import { createLiveView, markNonTextBlocks } from '../stream.js'
+import { createLiveView, markNonTextBlocks, splitBlocks, pushBlock } from '../stream.js'
 import { blocksSignature } from '../index.js'
 
 const feed = (view, hand, events) => {
@@ -320,6 +320,210 @@ const feed = (view, hand, events) => {
   assert.equal(blocks[0].text.startsWith(warning), false, '不能修改原数组')
   assert.equal(markNonTextBlocks(blocks, 'opencode')[0].text, blocks[0].text)
   console.log('16) 历史 claude blocks 警告 ok')
+}
+
+// ── 17) 工具 output 截断 2000 字 ──────────────────────────────────────────
+{
+  const view = createLiveView('opencode')
+  const long = 'z'.repeat(5000)
+  const blocks = feed(view, 'opencode', [
+    { type: 'tool_use', part: { id: 'w1', tool: 'write', state: { input: { path: 'a.txt' }, status: 'completed', output: long } } },
+  ])
+  const tool = blocks.find((b) => b.kind === 'tool')
+  assert.ok(tool, 'tool 块存在')
+  assert.equal(tool.output.length, 2000, 'output 截断到 2000')
+  console.log('17) output 截断 2000 ok')
+}
+
+// ── 18) 同 id 去重：running→completed 只留一块，id 用上游 part.id / item.id / block.id ──
+{
+  // opencode：part.id
+  const opencode = createLiveView('opencode')
+  const ocBlocks = feed(opencode, 'opencode', [
+    { type: 'tool_use', part: { id: 'oc1', tool: 'bash', state: { input: { command: 'ls' }, status: 'running' } } },
+    { type: 'tool_use', part: { id: 'oc1', tool: 'bash', state: { input: { command: 'ls' }, status: 'completed', output: 'ok' } } },
+  ])
+  let tools = ocBlocks.filter((b) => b.kind === 'tool')
+  assert.equal(tools.length, 1, 'opencode 同 part.id 不产生两个块')
+  assert.equal(tools[0].id, 'oc1', 'opencode id 用 part.id')
+  assert.equal(tools[0].status, 'completed')
+  assert.equal(tools[0].output, 'ok')
+
+  // codex：item.id
+  const codex = createLiveView('codex')
+  const cxBlocks = feed(codex, 'codex', [
+    { type: 'item.started', item: { id: 'cx1', type: 'command_execution', command: 'ls' } },
+    { type: 'item.completed', item: { id: 'cx1', type: 'command_execution', command: 'ls', exit_code: 0, aggregated_output: 'done' } },
+  ])
+  tools = cxBlocks.filter((b) => b.kind === 'tool')
+  assert.equal(tools.length, 1, 'codex 同 item.id 不产生两个块')
+  assert.equal(tools[0].id, 'cx1', 'codex id 用 item.id')
+  assert.equal(tools[0].output, 'done')
+
+  // claude：tool_use 的 block.id
+  const claude = createLiveView('claude')
+  const clBlocks = feed(claude, 'claude', [
+    { type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'ls' } } } },
+    { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'ls' } }] } },
+  ])
+  tools = clBlocks.filter((b) => b.kind === 'tool')
+  assert.equal(tools.length, 1, 'claude 同 tool_use id 不产生两个块')
+  assert.equal(tools[0].id, 'tu1', 'claude id 用 block.id')
+  console.log('18) 同 id 去重 ok')
+}
+
+// ── 19) claude tool_result 回填到同 id 块（名字保留、状态置 completed/failed）──
+{
+  const view = createLiveView('claude')
+  feed(view, 'claude', [
+    { type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tu9', name: 'Write', input: { file_path: 'a.txt' } } } },
+  ])
+  const blocks = feed(view, 'claude', [
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu9', content: '已写入 a.txt' }] } },
+  ])
+  const tools = blocks.filter((b) => b.kind === 'tool')
+  assert.equal(tools.length, 1, 'tool_result 不产生新块')
+  const tool = tools[0]
+  assert.equal(tool.name, 'Write', '名字保留')
+  assert.equal(tool.status, 'completed')
+  assert.equal(tool.output, '已写入 a.txt', 'tool_result 的 content 回填到同 id 块')
+
+  // is_error → failed；content 也支持 [{text}] 数组形态
+  const errored = feed(view, 'claude', [
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu9', is_error: true, content: [{ type: 'text', text: '写入失败' }] }] } },
+  ])
+  const updated = errored.find((b) => b.kind === 'tool' && b.id === 'tu9')
+  assert.equal(updated.status, 'failed')
+  assert.equal(updated.output, '写入失败')
+  assert.equal(errored.filter((b) => b.kind === 'tool').length, 1)
+  console.log('19) claude tool_result 回填 ok')
+}
+
+// ── splitBlocks：纯函数，从各家代表性 JSONL 样本切块 ──────────────────────
+// ①思维链 ②正文输出 ③工具调用；解析失败一律回落成 text 一块，绝不丢内容。
+{
+  const kinds = (blocks) => blocks.map((b) => b.kind)
+
+  // opencode run --format json
+  const opencode = splitBlocks('opencode', [
+    JSON.stringify({ type: 'reasoning', part: { type: 'reasoning', text: '先看目录' } }),
+    JSON.stringify({ type: 'text', part: { id: 'p1', text: '你好' } }),
+    JSON.stringify({ type: 'tool_use', part: { id: 't1', tool: 'bash', state: { input: { command: 'ls -la' }, status: 'completed' } } }),
+  ].join('\n'))
+  assert.deepEqual(kinds(opencode), ['reasoning', 'text', 'tool'], 'opencode 三类切分')
+  assert.equal(opencode[0].text, '先看目录')
+  assert.equal(opencode[1].text, '你好')
+  assert.equal(opencode[2].name, 'bash')
+  assert.equal(opencode[2].detail, 'ls -la', '工具关键参数')
+  assert.equal(opencode[2].status, 'ok', 'completed → ok')
+
+  // claude --output-format stream-json --include-partial-messages
+  const claude = splitBlocks('claude', [
+    JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '想一下' } } }),
+    JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '正文' } } }),
+    JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'done' }] } }),
+  ].join('\n'))
+  assert.ok(claude.some((b) => b.kind === 'reasoning' && b.text === '想一下'), 'claude thinking → reasoning')
+  assert.ok(claude.some((b) => b.kind === 'text' && b.text === '正文'), 'claude text_delta → text')
+  const claudeTool = claude.filter((b) => b.kind === 'tool')
+  assert.equal(claudeTool.length, 1, 'claude tool_use + tool_result 同 id 合并成一块（running→ok）')
+  assert.equal(claudeTool[0].name, 'Bash')
+  assert.equal(claudeTool[0].status, 'ok', 'tool_result 更新状态 → ok')
+
+  // codex exec --json
+  const codex = splitBlocks('codex', [
+    JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', id: 'r1', text: '盘一下' } }),
+    JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', id: 'm1', text: '结论' } }),
+    JSON.stringify({ type: 'item.started', item: { type: 'command_execution', id: 'c1', command: 'ls' } }),
+    JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', id: 'c1', command: 'ls', exit_code: 1, aggregated_output: 'err' } }),
+  ].join('\n'))
+  assert.ok(codex.some((b) => b.kind === 'reasoning' && b.text === '盘一下'), 'codex reasoning')
+  assert.ok(codex.some((b) => b.kind === 'text' && b.text === '结论'), 'codex agent_message')
+  const codexTools = codex.filter((b) => b.kind === 'tool')
+  assert.equal(codexTools[0].name, 'command')
+  assert.equal(codexTools[0].status, 'error', '同 id started→completed 合并，exit_code!=0 → error')
+  // 单独喂 item.started：running
+  const startedOnly = splitBlocks('codex', JSON.stringify({ type: 'item.started', item: { type: 'command_execution', id: 'c1', command: 'ls' } }))
+  assert.equal(startedOnly[0].status, 'running', 'item.started → running')
+  const completedOk = splitBlocks('codex', JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', id: 'c1', command: 'ls', exit_code: 0 } }))
+  assert.equal(completedOk[0].status, 'ok', 'exit_code=0 → ok')
+
+  // 通用规则：type 含 reasoning/thinking → reasoning；含 tool → tool
+  assert.equal(splitBlocks('opencode', JSON.stringify({ type: 'thinking', text: 'hmm' }))[0].kind, 'reasoning')
+  assert.equal(splitBlocks('opencode', JSON.stringify({ type: 'reasoning_delta', text: 'hmm' }))[0].kind, 'reasoning')
+  assert.equal(splitBlocks('claude', JSON.stringify({ type: 'thinking', text: 'hmm' }))[0].kind, 'reasoning', 'claude type 含 thinking → reasoning')
+  const generic = splitBlocks('opencode', JSON.stringify({ type: 'mcp_tool_call', name: 'fetch', arguments: { url: 'http://x' }, status: 'completed' }))
+  assert.equal(generic[0].kind, 'tool', 'type 含 tool → tool')
+  assert.equal(generic[0].status, 'ok')
+  const toolResult = splitBlocks('opencode', JSON.stringify({ type: 'tool_result', tool_use_id: 'x', output: 'o' }))
+  assert.equal(toolResult[0].kind, 'tool', 'tool_result → tool')
+
+  // ACP session/update
+  const acp = splitBlocks('opencode', [
+    JSON.stringify({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想' } }),
+    JSON.stringify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '答' } }),
+    JSON.stringify({ sessionUpdate: 'tool_call', toolCallId: 't', title: 'Bash' }),
+  ].join('\n'))
+  assert.deepEqual(kinds(acp), ['reasoning', 'text', 'tool'], 'ACP 三类切分')
+
+  // ── 解析失败一律回落成 text 一块，绝不丢内容 ──────────────────────────────
+  const fallback1 = splitBlocks('opencode', '{这不是合法 JSON')
+  assert.equal(fallback1.length, 1)
+  assert.equal(fallback1[0].kind, 'text')
+  assert.ok(fallback1[0].text.includes('这不是合法 JSON'), '坏 JSON 原样保留')
+  const fallback2 = splitBlocks('codex', '普通输出，不是 JSON')
+  assert.deepEqual(kinds(fallback2), ['text'])
+  assert.equal(fallback2[0].text, '普通输出，不是 JSON')
+  const fallback3 = splitBlocks('claude', '{"type":"stream_event","event":{broken')
+  assert.deepEqual(kinds(fallback3), ['text'], '半行 JSON 回落 text')
+  // 多行里坏行不拖累好行，也不丢内容
+  const mixed = splitBlocks('opencode', [
+    JSON.stringify({ type: 'text', part: { text: '好行' } }),
+    '{bad line',
+    'plain line',
+  ].join('\n'))
+  assert.ok(mixed.some((b) => b.kind === 'text' && b.text.includes('好行')), '好行保留')
+  assert.ok(mixed.some((b) => String(b.text).includes('{bad line')), '坏行保留')
+  assert.ok(mixed.some((b) => String(b.text).includes('plain line')), '纯文本行保留')
+  assert.deepEqual(splitBlocks('opencode', ''), [])
+  assert.deepEqual(splitBlocks('opencode', '   \n  '), [])
+
+  // ── 工具参数截断 200 字 ───────────────────────────────────────────────────
+  const long = 'x'.repeat(500)
+  const trunc = splitBlocks('opencode', JSON.stringify({ type: 'tool_use', part: { tool: 'write', state: { input: { path: long } } } }))
+  assert.equal(trunc[0].kind, 'tool')
+  assert.equal(trunc[0].detail.length, 200, '关键参数截断到 200 字')
+  assert.equal(trunc[0].detail, 'x'.repeat(200))
+
+  // ── 每块文本 4KB，超出截尾 ───────────────────────────────────────────────
+  const big = splitBlocks('opencode', JSON.stringify({ type: 'text', part: { text: 'y'.repeat(10000) } }))
+  assert.ok(big[0].text.length <= 4096, '每块文本 4KB')
+  assert.ok(big[0].text.startsWith('yyy'), '截尾保留开头')
+
+  // ── 总量限 200 块 ─────────────────────────────────────────────────────────
+  const manyLines = []
+  for (let i = 0; i < 500; i += 1) manyLines.push(JSON.stringify({ type: 'tool_use', part: { id: `t${i}`, tool: `t${i}`, state: { input: {} } } }))
+  assert.ok(splitBlocks('opencode', manyLines.join('\n')).length <= 200, '总量限 200 块')
+
+  // ── pushBlock：纯累积器，连续同类合并 + 同 id 工具合并 + 截尾 ────────────
+  let list = []
+  list = pushBlock(list, { kind: 'text', text: '一' })
+  list = pushBlock(list, { kind: 'text', text: '二' })
+  assert.equal(list.length, 1, '连续 text 合并')
+  assert.equal(list[0].text, '一二')
+  list = pushBlock(list, { kind: 'reasoning', text: '想' })
+  list = pushBlock(list, { kind: 'reasoning', text: '想想' })
+  assert.equal(list.filter((b) => b.kind === 'reasoning').length, 1, '连续 reasoning 合并')
+  list = pushBlock(list, { kind: 'tool', id: 'a', name: 'Bash', status: 'running' })
+  list = pushBlock(list, { kind: 'tool', id: 'a', status: 'ok' })
+  const tools = list.filter((b) => b.kind === 'tool')
+  assert.equal(tools.length, 1, '同 id 工具合并')
+  assert.equal(tools[0].status, 'ok', 'status 更新')
+  assert.equal(tools[0].name, 'Bash', '名字保留')
+  list = pushBlock(list, { kind: 'text', text: 'z'.repeat(10000) })
+  assert.ok(list[list.length - 1].text.length <= 4096, 'pushBlock 截尾 4KB')
+  console.log('splitBlocks / pushBlock 纯函数 ok')
 }
 
 console.log('ok')

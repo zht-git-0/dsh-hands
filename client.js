@@ -130,6 +130,37 @@ window.__ModuleLoader__.load({
       handClaude: 'claude · architecture',
       handOpencode: 'opencode · coding',
       handGemini: 'gemini · summaries',
+      providersBtn: 'Providers',
+      providersTitle: 'Custom Providers',
+      providersClose: 'Close',
+      providersAdd: '+ Add Provider',
+      providersEdit: 'Edit',
+      providersDelete: 'Delete',
+      providersConfirmDelete: 'Delete "{name}"?',
+      providersConfirmDeleteBtn: 'Confirm Delete',
+      providersConfirmOverwrite: 'Provider "{name}" already exists. Saving will overwrite it.',
+      providersConfirmOverwriteBtn: 'Confirm Overwrite',
+      providersCancel: 'Cancel',
+      providersSave: 'Save',
+      providersSaving: 'Saving…',
+      providersDeleting: 'Deleting…',
+      providersEmpty: 'No custom providers configured for this hand yet.',
+      providersFieldName: 'Name',
+      providersFieldBaseUrl: 'Base URL',
+      providersFieldApiKey: 'API Key',
+      providersFieldApiKeyHint: 'Keep the masked value unchanged to preserve the existing key; clear it to use apiKeyEnv.',
+      providersFieldApiKeyEnv: 'API Key Env Var',
+      providersFieldModel: 'Default Model',
+      providersFieldEnv: 'Extra env (JSON object, optional)',
+      providersFieldConfig: 'Extra config (JSON object, optional)',
+      providersKeyDirect: 'Direct',
+      providersKeyEnv: 'Env',
+      providersKeyNone: 'Unset',
+      providersLegacyBadge: 'legacy top-level',
+      providersLegacyDeleteHint: 'Legacy top-level entry; edit hands-providers.json manually to remove.',
+      providersSaved: 'Saved provider "{name}".',
+      providersDeleted: 'Deleted provider "{name}".',
+      providersJsonInvalid: '{field} must be a valid JSON object.',
     };
 
     const zh = {
@@ -235,6 +266,37 @@ window.__ModuleLoader__.load({
       handClaude: 'claude · 架构',
       handOpencode: 'opencode · 写码',
       handGemini: 'gemini · 摘要/翻译',
+      providersBtn: '供应商',
+      providersTitle: '自定义供应商',
+      providersClose: '关闭',
+      providersAdd: '+ 新增供应商',
+      providersEdit: '编辑',
+      providersDelete: '删除',
+      providersConfirmDelete: '确认删除「{name}」？',
+      providersConfirmDeleteBtn: '确认删除',
+      providersConfirmOverwrite: '已存在同名供应商「{name}」，继续保存将覆盖更新。',
+      providersConfirmOverwriteBtn: '确认覆盖',
+      providersCancel: '取消',
+      providersSave: '保存',
+      providersSaving: '保存中…',
+      providersDeleting: '删除中…',
+      providersEmpty: '当前手下还没有自定义供应商。',
+      providersFieldName: '供应商名称 (name)',
+      providersFieldBaseUrl: 'Base URL',
+      providersFieldApiKey: 'API Key (apiKey)',
+      providersFieldApiKeyHint: '保留掩码原样不变则沿用原密钥；清空后改填环境变量名即可切换为 env 读取。',
+      providersFieldApiKeyEnv: '环境变量名 (apiKeyEnv)',
+      providersFieldModel: '默认模型 (model)',
+      providersFieldEnv: '附加 env（可选 JSON 对象）',
+      providersFieldConfig: '附加 config（可选 JSON 对象）',
+      providersKeyDirect: '直填',
+      providersKeyEnv: '环境变量',
+      providersKeyNone: '未设置',
+      providersLegacyBadge: '顶层旧配置',
+      providersLegacyDeleteHint: '顶层旧格式条目，为保留兼容请手动编辑 hands-providers.json。',
+      providersSaved: '已保存供应商「{name}」。',
+      providersDeleted: '已删除供应商「{name}」。',
+      providersJsonInvalid: '{field} 必须是有效的 JSON 对象。',
     };
 
     // MarkdownText 在流式时会缓存 labels 的引用；按语言返回固定对象，避免每个字重建解析器。
@@ -1183,6 +1245,54 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function listProviders(hand) {
+        if (!fetchImpl) return { ok: false, error: 'fetch unavailable', providers: [] };
+        try {
+          const response = await fetchImpl(
+            endpointOf(`dsh-hands/providers?hand=${encodeURIComponent(String(hand || ''))}`),
+            {
+              cache: 'no-store',
+              credentials: 'same-origin',
+              headers: { accept: 'application/json' },
+            },
+          );
+          let data = null;
+          try {
+            data = await response.json();
+          } catch {
+            data = null;
+          }
+          if (!response || !response.ok || data?.ok === false) {
+            throw new Error(String(data?.error || `HTTP ${response ? response.status : 0}`));
+          }
+          return {
+            ok: true,
+            providers: Array.isArray(data?.providers) ? data.providers : [],
+            file: String(data?.file || ''),
+          };
+        } catch (error) {
+          return { ok: false, error: failureOf(error), providers: [] };
+        }
+      }
+
+      async function saveProvider(payload) {
+        try {
+          const data = await postJson('dsh-hands/providers/save', payload || {});
+          return { ok: true, data };
+        } catch (error) {
+          return { ok: false, error: failureOf(error) };
+        }
+      }
+
+      async function deleteProvider(payload) {
+        try {
+          const data = await postJson('dsh-hands/providers/delete', payload || {});
+          return { ok: true, data };
+        } catch (error) {
+          return { ok: false, error: failureOf(error) };
+        }
+      }
+
       function applySelection(next) {
         const hand = String(next?.hand || '');
         const key = String(next?.key || '');
@@ -1581,6 +1691,9 @@ window.__ModuleLoader__.load({
         cancelTurn,
         archiveSession,
         rerunTurn,
+        listProviders,
+        saveProvider,
+        deleteProvider,
         appendLive,
         // 测试用：断言 timer / EventSource / live 记账都清干净
         debug() {
@@ -2175,6 +2288,10 @@ window.__ModuleLoader__.load({
       .dsh-hands-blockToolName{flex:none;font-weight:600}
       .dsh-hands-blockToolDetail{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.85}
       .dsh-hands-blockToolState{flex:none;opacity:.85}
+      .dsh-hands-blockToolDot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-label-tertiary);opacity:.6}
+      .dsh-hands-blockToolDot[data-status=ok]{background:var(--dsw-alias-state-success-primary);opacity:1}
+      .dsh-hands-blockToolDot[data-status=error]{background:var(--dsw-alias-state-error-primary);opacity:1}
+      .dsh-hands-blockToolDot[data-status=running]{background:var(--dsw-alias-state-business-primary);opacity:1;animation:dsh-hands-pulse 1.6s ease-out infinite;--tone-color:var(--dsw-alias-state-business-primary)}
       .dsh-hands-blockTool[data-status=completed] .dsh-hands-blockToolState,.dsh-hands-blockTool[data-status=ok] .dsh-hands-blockToolState{color:var(--dsw-alias-state-success-primary)}
       .dsh-hands-blockTool[data-status=failed] .dsh-hands-blockToolState,.dsh-hands-blockTool[data-status=error] .dsh-hands-blockToolState{color:var(--dsw-alias-state-error-primary)}
       .dsh-hands-blockText{white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
@@ -2215,6 +2332,53 @@ window.__ModuleLoader__.load({
       .dsh-hands-v2-older:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
       .dsh-hands-v2-older:disabled{opacity:.5;cursor:default}
       .dsh-hands-v2-hint{flex:1;display:flex;align-items:center;justify-content:center;min-height:80px;padding:20px 12px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+      .dsh-hands-v2-railBtn{margin-left:auto;height:24px;padding:0 9px;font-size:11px;line-height:22px}
+      .dsh-hands-prov-backdrop{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.58)}
+      .dsh-hands-prov-dialog{display:flex;flex-direction:column;width:100%;max-width:720px;max-height:86vh;border:.5px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);overflow:hidden;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+      .dsh-hands-prov-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:.5px solid var(--dsw-alias-border-l2)}
+      .dsh-hands-prov-headText{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+      .dsh-hands-prov-title{font-size:13.5px;font-weight:600;line-height:19px}
+      .dsh-hands-prov-sub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace)}
+      .dsh-hands-prov-tabs{display:flex;align-items:center;gap:6px;padding:8px 14px;border-bottom:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-secondary)}
+      .dsh-hands-prov-tab{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:.5px solid transparent;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}
+      .dsh-hands-prov-tab:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+      .dsh-hands-prov-tab[data-active=true]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}
+      .dsh-hands-prov-tabDot{width:6px;height:6px;border-radius:50%;background:var(--hand-color,var(--dsw-alias-label-tertiary))}
+      .dsh-hands-prov-tabsRight{margin-left:auto;display:flex;align-items:center;gap:6px}
+      .dsh-hands-prov-primaryBtn{height:24px;padding:0 10px;border:0;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-brand-primary);color:#fff;font:inherit;font-size:11.5px;line-height:24px;font-weight:500;cursor:pointer}
+      .dsh-hands-prov-primaryBtn:disabled{opacity:.5;cursor:default}
+      .dsh-hands-prov-dangerBtn{height:22px;padding:0 8px;border:.5px solid var(--dsw-alias-state-error-primary);border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 14%,transparent);color:var(--dsw-alias-state-error-primary);font:inherit;font-size:10.5px;line-height:20px;cursor:pointer}
+      .dsh-hands-prov-dangerBtn:disabled{opacity:.5;cursor:default}
+      .dsh-hands-prov-warnBtn{height:24px;padding:0 10px;border:0;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-state-warn-primary);color:#111;font:inherit;font-size:11.5px;line-height:24px;font-weight:600;cursor:pointer}
+      .dsh-hands-prov-body{flex:1;min-height:0;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+      .dsh-hands-prov-notice{padding:7px 10px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;font-size:11.5px;line-height:17px;white-space:pre-wrap;overflow-wrap:anywhere}
+      .dsh-hands-prov-notice[data-tone=ok]{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);color:var(--dsw-alias-state-success-primary)}
+      .dsh-hands-prov-notice[data-tone=error]{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 60%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-state-error-primary)}
+      .dsh-hands-prov-notice[data-tone=warn]{border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 60%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);color:var(--dsw-alias-state-warn-primary)}
+      .dsh-hands-prov-list{display:flex;flex-direction:column;gap:8px}
+      .dsh-hands-prov-card{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-secondary)}
+      .dsh-hands-prov-cardTop{display:flex;align-items:center;gap:8px;min-width:0}
+      .dsh-hands-prov-name{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dsh-hands-prov-badge{flex:none;padding:0 6px;border:.5px solid var(--dsw-alias-border-l2);border-radius:999px;font-size:10px;line-height:16px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-1)}
+      .dsh-hands-prov-badge[data-mode=apiKey]{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 40%,var(--dsw-alias-border-l2))}
+      .dsh-hands-prov-badge[data-mode=none]{color:var(--dsw-alias-state-warn-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 40%,var(--dsw-alias-border-l2))}
+      .dsh-hands-prov-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
+      .dsh-hands-prov-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:4px 12px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
+      .dsh-hands-prov-metaItem{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dsh-hands-prov-metaLabel{color:var(--dsw-alias-label-tertiary);margin-right:4px}
+      .dsh-hands-prov-confirmBar{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:6px;border-top:.5px solid var(--dsw-alias-border-l2);font-size:11px;color:var(--dsw-alias-state-warn-primary)}
+      .dsh-hands-prov-form{display:flex;flex-direction:column;gap:10px;padding:12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-secondary)}
+      .dsh-hands-prov-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+      .dsh-hands-prov-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+      .dsh-hands-prov-fieldFull{grid-column:1 / -1}
+      .dsh-hands-prov-label{font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary);font-weight:500}
+      .dsh-hands-prov-input,.dsh-hands-prov-textarea{width:100%;padding:6px 8px;border:.5px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:17px}
+      .dsh-hands-prov-input:disabled{opacity:.65;cursor:not-allowed}
+      .dsh-hands-prov-textarea{min-height:66px;resize:vertical;font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11px;line-height:16px}
+      .dsh-hands-prov-input:focus,.dsh-hands-prov-textarea:focus{outline:1px solid var(--dsw-alias-brand-primary);outline-offset:-1px}
+      .dsh-hands-prov-hint{font-size:10.5px;line-height:14px;color:var(--dsw-alias-label-tertiary)}
+      .dsh-hands-prov-formFoot{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+      @media (max-width:560px){.dsh-hands-prov-grid{grid-template-columns:1fr}}
       @keyframes dsh-hands-pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--tone-color,var(--dsw-alias-label-tertiary)) 45%,transparent)}70%{box-shadow:0 0 0 5px transparent}100%{box-shadow:0 0 0 0 transparent}}
       @keyframes dsh-hands-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
       @media (prefers-reduced-motion:reduce){.dsh-hands-v2-dot[data-tone=running],.dsh-hands-v2-agentDot[data-tone=running]{animation:none}.dsh-hands-v2 .dsh-hands-cursor{animation:none}}
@@ -2958,7 +3122,7 @@ window.__ModuleLoader__.load({
     }
 
     function HandsRail(props) {
-      const { store, t, onPick } = props;
+      const { store, t, onPick, onOpenProviders } = props;
       const slice = useStoreSlice(store, 'agents');
       return h(
         'div',
@@ -3002,6 +3166,18 @@ window.__ModuleLoader__.load({
               )
             : null,
         ),
+        typeof onOpenProviders === 'function'
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-hands-v2-btn dsh-hands-v2-railBtn',
+                title: t('providersTitle'),
+                onClick: onOpenProviders,
+              },
+              t('providersBtn'),
+            )
+          : null,
       );
     }
 
@@ -3292,9 +3468,17 @@ window.__ModuleLoader__.load({
       const { t, blocks, running } = props;
       const stateText = (status) => {
         const value = String(status || '').toLowerCase();
-        if (value === 'completed' || value === 'ok') return t('toolDone');
+        if (value === 'completed' || value === 'ok' || value === 'done' || value === 'success') return t('toolDone');
         if (value === 'failed' || value === 'error') return t('toolFailed');
         if (value === 'running') return t('toolRunning');
+        return '';
+      };
+      // 状态点：统一认 running / ok / error，兼容历史 completed / failed
+      const statusTone = (status) => {
+        const value = String(status || '').toLowerCase();
+        if (value === 'ok' || value === 'completed' || value === 'done' || value === 'success') return 'ok';
+        if (value === 'error' || value === 'failed') return 'error';
+        if (value === 'running') return 'running';
         return '';
       };
       return h(
@@ -3304,6 +3488,13 @@ window.__ModuleLoader__.load({
           if (block.kind === 'tool') {
             const head = [
               h('span', { key: 'icon', className: 'dsh-hands-blockToolIcon' }, '⚙'),
+              // 状态点：running / ok / error
+              h('span', {
+                key: 'dot',
+                className: 'dsh-hands-blockToolDot',
+                'data-status': statusTone(block.status),
+                'aria-hidden': true,
+              }),
               h('span', { key: 'name', className: 'dsh-hands-blockToolName' }, block.name || 'tool'),
               block.detail
                 ? h(
@@ -3322,12 +3513,12 @@ window.__ModuleLoader__.load({
             if (input) sections.push(`${t('toolArgs')}\n${input}`);
             if (output) sections.push(`${t('toolOutput')}\n${output}`);
             const body = sections.join('\n\n');
-            // 有参数或输出的工具：默认折叠，点开看 JSON/结果
+            // 有参数或输出的工具：默认折叠，点开看 JSON/结果；没有 body 也用 <details> 只留一行
             if (!body) {
               return h(
-                'div',
+                'details',
                 { key: `b${index}`, className: 'dsh-hands-blockTool', 'data-status': block.status || '' },
-                h('div', { className: 'dsh-hands-blockToolHead' }, head),
+                h('summary', { className: 'dsh-hands-blockToolHead' }, head),
               );
             }
             return h(
@@ -4042,12 +4233,559 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const PROVIDER_HANDS = ['agy', 'claude', 'opencode'];
+
+    function emptyProviderDraft() {
+      return {
+        editingName: '',
+        name: '',
+        baseUrl: '',
+        apiKey: '',
+        apiKeyEnv: '',
+        model: '',
+        envText: '',
+        configText: '',
+      };
+    }
+
+    function providerKeySummary(item, t) {
+      if (item.keyMode === 'apiKey') {
+        return `${t('providersKeyDirect')} (${item.apiKey || '****'})`;
+      }
+      if (item.keyMode === 'apiKeyEnv') {
+        return `${t('providersKeyEnv')} (${item.apiKeyEnv})`;
+      }
+      if (item.keyMode === 'authToken') {
+        return `${t('providersKeyDirect')} (authToken)`;
+      }
+      if (item.keyMode === 'authTokenEnv') {
+        return `${t('providersKeyEnv')} (${item.authTokenEnv})`;
+      }
+      return t('providersKeyNone');
+    }
+
+    function HandsProvidersModal(props) {
+      const { store, t, initialHand, onClose } = props;
+      const defaultHand = PROVIDER_HANDS.includes(initialHand) ? initialHand : 'claude';
+      const [hand, setHand] = React.useState(defaultHand);
+      const [providers, setProviders] = React.useState([]);
+      const [filePath, setFilePath] = React.useState('~/.dsh/hands-providers.json');
+      const [loading, setLoading] = React.useState(false);
+      const [busy, setBusy] = React.useState(false);
+      const [notice, setNotice] = React.useState(null);
+      const [formOpen, setFormOpen] = React.useState(false);
+      const [draft, setDraft] = React.useState(emptyProviderDraft);
+      const [confirmDelete, setConfirmDelete] = React.useState('');
+      const [confirmOverwrite, setConfirmOverwrite] = React.useState('');
+
+      const loadList = React.useCallback(
+        async (targetHand) => {
+          setLoading(true);
+          const res = await store.listProviders(targetHand);
+          setLoading(false);
+          if (!res.ok) {
+            setProviders([]);
+            setNotice({ tone: 'error', text: res.error || t('loadFailed') });
+            return;
+          }
+          setProviders(res.providers);
+          if (res.file) setFilePath(res.file);
+        },
+        [store, t],
+      );
+
+      React.useEffect(() => {
+        loadList(hand);
+      }, [hand, loadList]);
+
+      React.useEffect(() => {
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape' && !busy) onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [busy, onClose]);
+
+      const switchHand = (nextHand) => {
+        if (busy || nextHand === hand) return;
+        setHand(nextHand);
+        setFormOpen(false);
+        setDraft(emptyProviderDraft());
+        setConfirmDelete('');
+        setConfirmOverwrite('');
+        setNotice(null);
+      };
+
+      const openAddForm = () => {
+        setDraft(emptyProviderDraft());
+        setFormOpen(true);
+        setConfirmDelete('');
+        setConfirmOverwrite('');
+        setNotice(null);
+      };
+
+      const openEditForm = (item) => {
+        setDraft({
+          editingName: String(item.name || ''),
+          name: String(item.name || ''),
+          baseUrl: String(item.baseUrl || ''),
+          apiKey: String(item.apiKey || ''),
+          apiKeyEnv: String(item.apiKeyEnv || ''),
+          model: String(item.model || ''),
+          envText: item.env ? JSON.stringify(item.env, null, 2) : '',
+          configText: item.config ? JSON.stringify(item.config, null, 2) : '',
+        });
+        setFormOpen(true);
+        setConfirmDelete('');
+        setConfirmOverwrite('');
+        setNotice(null);
+      };
+
+      const parseJsonField = (text, label) => {
+        const trimmed = String(text || '').trim();
+        if (!trimmed) return { ok: true, value: null };
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { ok: false, error: t('providersJsonInvalid').replace('{field}', label) };
+          }
+          return { ok: true, value: parsed };
+        } catch {
+          return { ok: false, error: t('providersJsonInvalid').replace('{field}', label) };
+        }
+      };
+
+      const submitForm = async (confirmedOverwrite = false) => {
+        if (busy) return;
+        const cleanName = String(draft.name || '').trim();
+        const isDuplicateAdd =
+          !draft.editingName && cleanName && providers.some((item) => item.name === cleanName);
+        if (isDuplicateAdd && !confirmedOverwrite) {
+          setConfirmOverwrite(cleanName);
+          return;
+        }
+        const envParsed = parseJsonField(draft.envText, 'env');
+        if (!envParsed.ok) {
+          setNotice({ tone: 'error', text: envParsed.error });
+          return;
+        }
+        const configParsed = parseJsonField(draft.configText, 'config');
+        if (!configParsed.ok) {
+          setNotice({ tone: 'error', text: configParsed.error });
+          return;
+        }
+
+        setBusy(true);
+        setNotice(null);
+        const res = await store.saveProvider({
+          hand,
+          name: cleanName,
+          baseUrl: String(draft.baseUrl || '').trim(),
+          apiKey: String(draft.apiKey || '').trim(),
+          apiKeyEnv: String(draft.apiKeyEnv || '').trim(),
+          model: String(draft.model || '').trim(),
+          env: envParsed.value,
+          config: configParsed.value,
+        });
+        setBusy(false);
+        if (!res.ok) {
+          setNotice({ tone: 'error', text: res.error || 'save failed' });
+          return;
+        }
+        setConfirmOverwrite('');
+        setFormOpen(false);
+        setDraft(emptyProviderDraft());
+        await loadList(hand);
+        setNotice({ tone: 'ok', text: t('providersSaved').replace('{name}', cleanName) });
+      };
+
+      const runDelete = async (name) => {
+        if (busy) return;
+        setBusy(true);
+        setNotice(null);
+        const res = await store.deleteProvider({ hand, name });
+        setBusy(false);
+        if (!res.ok) {
+          setConfirmDelete('');
+          setNotice({ tone: 'error', text: res.error || 'delete failed' });
+          return;
+        }
+        setConfirmDelete('');
+        if (formOpen && draft.editingName === name) {
+          setFormOpen(false);
+          setDraft(emptyProviderDraft());
+        }
+        await loadList(hand);
+        setNotice({ tone: 'ok', text: t('providersDeleted').replace('{name}', name) });
+      };
+
+      return h(
+        'div',
+        {
+          className: 'dsh-hands-prov-backdrop',
+          onClick: (event) => {
+            if (event.target === event.currentTarget && !busy) onClose();
+          },
+        },
+        h(
+          'div',
+          {
+            className: 'dsh-hands-prov-dialog',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': t('providersTitle'),
+          },
+          h(
+            'div',
+            { className: 'dsh-hands-prov-head' },
+            h(
+              'div',
+              { className: 'dsh-hands-prov-headText' },
+              h('span', { className: 'dsh-hands-prov-title' }, t('providersTitle')),
+              h('span', { className: 'dsh-hands-prov-sub', title: filePath }, filePath),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-hands-v2-iconBtn',
+                title: t('providersClose'),
+                'aria-label': t('providersClose'),
+                disabled: busy,
+                onClick: onClose,
+              },
+              '✕',
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-hands-prov-tabs' },
+            PROVIDER_HANDS.map((tabHand) =>
+              h(
+                'button',
+                {
+                  key: tabHand,
+                  type: 'button',
+                  className: 'dsh-hands-prov-tab',
+                  'data-active': hand === tabHand ? 'true' : 'false',
+                  disabled: busy,
+                  onClick: () => switchHand(tabHand),
+                },
+                h('span', {
+                  className: 'dsh-hands-prov-tabDot',
+                  style: { '--hand-color': HAND_COLOR[tabHand] },
+                }),
+                HAND_DISPLAY[tabHand] || tabHand,
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dsh-hands-prov-tabsRight' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-hands-v2-iconBtn',
+                  title: t('refresh'),
+                  'aria-label': t('refresh'),
+                  disabled: busy || loading,
+                  onClick: () => loadList(hand),
+                },
+                '↻',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-hands-prov-primaryBtn',
+                  disabled: busy,
+                  onClick: openAddForm,
+                },
+                t('providersAdd'),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-hands-prov-body' },
+            notice
+              ? h('div', { className: 'dsh-hands-prov-notice', 'data-tone': notice.tone }, notice.text)
+              : null,
+            formOpen
+              ? h(
+                  'form',
+                  {
+                    className: 'dsh-hands-prov-form',
+                    onSubmit: (event) => {
+                      event.preventDefault();
+                      submitForm(false);
+                    },
+                  },
+                  h(
+                    'div',
+                    { className: 'dsh-hands-prov-grid' },
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldName')),
+                      h('input', {
+                        type: 'text',
+                        className: 'dsh-hands-prov-input',
+                        value: draft.name,
+                        disabled: busy || Boolean(draft.editingName),
+                        placeholder: 'teamorouter',
+                        onChange: (event) => {
+                          setConfirmOverwrite('');
+                          setDraft((prev) => ({ ...prev, name: event.target.value }));
+                        },
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldModel')),
+                      h('input', {
+                        type: 'text',
+                        className: 'dsh-hands-prov-input',
+                        value: draft.model,
+                        disabled: busy,
+                        placeholder: hand === 'claude' ? 'claude-sonnet-5-5' : 'deepseek-v4.1-flash',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, model: event.target.value })),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field dsh-hands-prov-fieldFull' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldBaseUrl')),
+                      h('input', {
+                        type: 'text',
+                        className: 'dsh-hands-prov-input',
+                        value: draft.baseUrl,
+                        disabled: busy,
+                        placeholder: 'https://api.example.com',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, baseUrl: event.target.value })),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldApiKey')),
+                      h('input', {
+                        type: 'text',
+                        className: 'dsh-hands-prov-input',
+                        value: draft.apiKey,
+                        disabled: busy,
+                        placeholder: 'sk-...',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, apiKey: event.target.value })),
+                      }),
+                      draft.editingName
+                        ? h('span', { className: 'dsh-hands-prov-hint' }, t('providersFieldApiKeyHint'))
+                        : null,
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldApiKeyEnv')),
+                      h('input', {
+                        type: 'text',
+                        className: 'dsh-hands-prov-input',
+                        value: draft.apiKeyEnv,
+                        disabled: busy,
+                        placeholder: hand === 'agy' ? 'GEMINI_API_KEY' : 'TEAMOROUTER_KEY',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, apiKeyEnv: event.target.value })),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldEnv')),
+                      h('textarea', {
+                        className: 'dsh-hands-prov-textarea',
+                        value: draft.envText,
+                        disabled: busy,
+                        placeholder: '{"ANTHROPIC_DEFAULT_HAIKU_MODEL": "..."}',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, envText: event.target.value })),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-hands-prov-field' },
+                      h('label', { className: 'dsh-hands-prov-label' }, t('providersFieldConfig')),
+                      h('textarea', {
+                        className: 'dsh-hands-prov-textarea',
+                        value: draft.configText,
+                        disabled: busy,
+                        placeholder: '{"package": "@opencode/ai/providers/openai-compatible"}',
+                        onChange: (event) => setDraft((prev) => ({ ...prev, configText: event.target.value })),
+                      }),
+                    ),
+                  ),
+                  confirmOverwrite
+                    ? h(
+                        'div',
+                        { className: 'dsh-hands-prov-notice', 'data-tone': 'warn' },
+                        t('providersConfirmOverwrite').replace('{name}', confirmOverwrite),
+                      )
+                    : null,
+                  h(
+                    'div',
+                    { className: 'dsh-hands-prov-formFoot' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-hands-v2-btn',
+                        disabled: busy,
+                        onClick: () => {
+                          setFormOpen(false);
+                          setConfirmOverwrite('');
+                          setDraft(emptyProviderDraft());
+                        },
+                      },
+                      t('providersCancel'),
+                    ),
+                    confirmOverwrite
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dsh-hands-prov-warnBtn',
+                            disabled: busy,
+                            onClick: () => submitForm(true),
+                          },
+                          busy ? t('providersSaving') : t('providersConfirmOverwriteBtn'),
+                        )
+                      : h(
+                          'button',
+                          {
+                            type: 'submit',
+                            className: 'dsh-hands-prov-primaryBtn',
+                            disabled: busy,
+                          },
+                          busy ? t('providersSaving') : t('providersSave'),
+                        ),
+                  ),
+                )
+              : null,
+            loading
+              ? h('div', { className: 'dsh-hands-v2-hint' }, t('loading'))
+              : providers.length
+                ? h(
+                    'div',
+                    { className: 'dsh-hands-prov-list' },
+                    providers.map((item) => {
+                      const isLegacy = item.scope === 'legacy';
+                      const confirming = confirmDelete === item.name;
+                      return h(
+                        'div',
+                        { key: item.name, className: 'dsh-hands-prov-card' },
+                        h(
+                          'div',
+                          { className: 'dsh-hands-prov-cardTop' },
+                          h('span', { className: 'dsh-hands-prov-name' }, item.name),
+                          h(
+                            'span',
+                            { className: 'dsh-hands-prov-badge', 'data-mode': item.keyMode },
+                            providerKeySummary(item, t),
+                          ),
+                          isLegacy
+                            ? h('span', { className: 'dsh-hands-prov-badge' }, t('providersLegacyBadge'))
+                            : null,
+                          h(
+                            'div',
+                            { className: 'dsh-hands-prov-actions' },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dsh-hands-v2-btn',
+                                disabled: busy,
+                                onClick: () => openEditForm(item),
+                              },
+                              t('providersEdit'),
+                            ),
+                            isLegacy
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'dsh-hands-v2-btn',
+                                    disabled: true,
+                                    title: t('providersLegacyDeleteHint'),
+                                  },
+                                  t('providersDelete'),
+                                )
+                              : h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'dsh-hands-prov-dangerBtn',
+                                    disabled: busy,
+                                    onClick: () => setConfirmDelete(confirming ? '' : item.name),
+                                  },
+                                  t('providersDelete'),
+                                ),
+                          ),
+                        ),
+                        h(
+                          'div',
+                          { className: 'dsh-hands-prov-meta' },
+                          h(
+                            'div',
+                            { className: 'dsh-hands-prov-metaItem', title: item.baseUrl || undefined },
+                            h('span', { className: 'dsh-hands-prov-metaLabel' }, 'baseUrl:'),
+                            item.baseUrl || '—',
+                          ),
+                          h(
+                            'div',
+                            { className: 'dsh-hands-prov-metaItem', title: item.model || undefined },
+                            h('span', { className: 'dsh-hands-prov-metaLabel' }, 'model:'),
+                            item.model || '—',
+                          ),
+                        ),
+                        confirming
+                          ? h(
+                              'div',
+                              { className: 'dsh-hands-prov-confirmBar' },
+                              h('span', null, t('providersConfirmDelete').replace('{name}', item.name)),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'dsh-hands-v2-btn',
+                                  disabled: busy,
+                                  onClick: () => setConfirmDelete(''),
+                                },
+                                t('providersCancel'),
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'dsh-hands-prov-dangerBtn',
+                                  disabled: busy,
+                                  onClick: () => runDelete(item.name),
+                                },
+                                busy ? t('providersDeleting') : t('providersConfirmDeleteBtn'),
+                              ),
+                            )
+                          : null,
+                      );
+                    }),
+                  )
+                : h('div', { className: 'dsh-hands-v2-hint' }, t('providersEmpty')),
+          ),
+        ),
+      );
+    }
+
     function HandsPaneV2(props) {
       const t = props.t || ((key) => key);
       const store = props.store;
       const hostRef = React.useRef(null);
       const [width, setWidth] = React.useState(0);
       const [view, setView] = React.useState('agents');
+      const [providersOpen, setProvidersOpen] = React.useState(false);
 
       React.useEffect(() => {
         store.start();
@@ -4105,7 +4843,15 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dsh-hands-v2-topwrap' },
-          showRail ? h(HandsRail, { key: 'rail', store, t, onPick: pickHand }) : null,
+          showRail
+            ? h(HandsRail, {
+                key: 'rail',
+                store,
+                t,
+                onPick: pickHand,
+                onOpenProviders: () => setProvidersOpen(true),
+              })
+            : null,
           h(
             'div',
             { className: 'dsh-hands-v2-body' },
@@ -4131,6 +4877,15 @@ window.__ModuleLoader__.load({
             : null,
           ),
         ),
+        providersOpen
+          ? h(HandsProvidersModal, {
+              key: 'providers',
+              store,
+              t,
+              initialHand: selection.hand,
+              onClose: () => setProvidersOpen(false),
+            })
+          : null,
       );
     }
 

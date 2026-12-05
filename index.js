@@ -11,6 +11,7 @@ import {
   collectOpencode,
   createLiveView,
   markNonTextBlocks,
+  normalizeToolStatus,
 } from './stream.js'
 import { createAcpSessionPool } from './acp/session-pool.mjs'
 
@@ -421,6 +422,24 @@ export function deriveBlocksFromText(text) {
   return blocks.slice(-80)
 }
 
+// 输出边界再兜一次：blocks 总量限 200、每块文本 4KB、关键参数 200 字，超出截尾。
+const BLOCK_CAP_COUNT = 200
+const BLOCK_CAP_TEXT = 4096
+const BLOCK_CAP_PARAM = 200
+export function capBlocks(blocks, maxCount = BLOCK_CAP_COUNT, maxText = BLOCK_CAP_TEXT) {
+  if (!Array.isArray(blocks)) return []
+  return blocks.slice(0, maxCount).map((block) => {
+    if (!block || typeof block !== 'object') return block
+    const copy = { ...block }
+    if (typeof copy.text === 'string' && copy.text.length > maxText) copy.text = copy.text.slice(0, maxText)
+    if (typeof copy.output === 'string' && copy.output.length > maxText) copy.output = copy.output.slice(0, maxText)
+    if (typeof copy.input === 'string' && copy.input.length > maxText) copy.input = copy.input.slice(0, maxText)
+    if (typeof copy.detail === 'string' && copy.detail.length > BLOCK_CAP_PARAM) copy.detail = copy.detail.slice(0, BLOCK_CAP_PARAM)
+    if (copy.kind === 'tool' && typeof copy.status === 'string' && copy.status) copy.status = normalizeToolStatus(copy.status)
+    return copy
+  })
+}
+
 function shortTextHash(value) {
   let hash = 2166136261
   const text = String(value || '')
@@ -720,6 +739,24 @@ export function winCmdExeOf(bin) {
   }
 }
 
+// 合并子进程环境变量：注入值覆盖同名键（Windows 上按大小写不敏感替换），其余继承 process.env；
+// undefined / null 不写进去，空串 '' 保留（用于显式清空父进程遗留变量）。
+export function mergeChildEnv(env, baseEnv = process.env) {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return baseEnv
+  const merged = { ...(baseEnv || {}) }
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined || v === null || typeof v === 'object' || typeof v === 'function' || typeof v === 'symbol') continue
+    if (process.platform === 'win32') {
+      const upper = k.toUpperCase()
+      for (const existing of Object.keys(merged)) {
+        if (existing !== k && existing.toUpperCase() === upper) delete merged[existing]
+      }
+    }
+    merged[k] = String(v)
+  }
+  return merged
+}
+
 // 跑一次进程。不经过 shell，参数数组直接交给 spawn，中文和空格都不会被拆坏。
 export function runProcess(bin, args, { cwd, timeoutSec = 900, input, onChunk, onSpawn, env } = {}) {
   return new Promise((resolve) => {
@@ -747,7 +784,7 @@ export function runProcess(bin, args, { cwd, timeoutSec = 900, input, onChunk, o
       child = spawn(spawnBin, spawnArgs, {
         cwd: cwd || undefined,
         windowsHide: true,
-        env: env || process.env,
+        env: mergeChildEnv(env, process.env),
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: needsShell,
         detached: process.platform !== 'win32',
@@ -913,6 +950,88 @@ export function buildGeminiArgs(prompt, { model = '', agentMode = true, dryRun =
   if (model) argv.push('--model', String(model))
   if (dryRun) argv.push('--dry-run')
   return argv
+}
+
+// 各手下的 model 参数写法。空串表示这家不接受 model；调用方要显式报 modelIgnored，
+// 不能把 --model 硬塞给不认识的 CLI。
+export function modelFlagFor(hand) {
+  const key = String(hand || '').toLowerCase()
+  if (key === 'codex') return '-m'
+  if (key === 'agy' || key === 'claude' || key === 'opencode' || key === 'gemini') return '--model'
+  return ''
+}
+
+// 把 model 插进 argv：codex/opencode 的 prompt 固定在末尾，必须插在 prompt 前；
+// 其余手下的选项可以放在 prompt 后。返回结构带着 modelIgnored，工具层据此报给调用方。
+export function applyModelArg(hand, argv, model) {
+  const list = Array.isArray(argv) ? [...argv] : []
+  const value = String(model ?? '').trim()
+  if (!value) return { argv: list, flag: '', modelApplied: false, modelIgnored: false }
+  const flag = modelFlagFor(hand)
+  if (!flag) return { argv: list, flag: '', modelApplied: false, modelIgnored: true }
+  if (list.includes(flag)) return { argv: list, flag, modelApplied: true, modelIgnored: false }
+  const key = String(hand || '').toLowerCase()
+  if (key === 'codex' || key === 'opencode') {
+    list.splice(Math.max(0, list.length - 1), 0, flag, value)
+  } else {
+    list.push(flag, value)
+  }
+  return { argv: list, flag, modelApplied: true, modelIgnored: false }
+}
+
+// hands_run 的统一参数层：只在这里吃掉五家的差异，不改各 *_run 的原始参数。
+export const HANDS_RUN_DEFAULT_MODELS = Object.freeze({
+  opencode: 'deepseek/deepseek-flash',
+  agy: 'gemini-4-hydrogen-high',
+  claude: 'sonnet',
+  codex: '',
+  gemini: '',
+})
+
+export function normalizeHandsRunArgs(args = {}, opts = {}) {
+  const hand = String(args.to || '').toLowerCase()
+  const write = args.write === true
+  const readOnlyRequested = args.readOnly === true
+  if (write && readOnlyRequested) {
+    throw new Error('write 与 readOnly 不能同时为 true；二选一，或都不传按只读处理')
+  }
+  if (!Object.hasOwn(HANDS_RUN_DEFAULT_MODELS, hand)) {
+    throw new Error(`未知 hand：${hand || '(empty)'}`)
+  }
+
+  const defaultModel = HANDS_RUN_DEFAULT_MODELS[hand] || ''
+  const resolved = resolveHandModelSpec(hand, args.model, {
+    explicitProvider: hand === 'agy' ? args.provider : '',
+    defaultModel,
+    providersFile: opts.providersFile,
+  })
+  const model = resolved.model
+  const readOnly = !write
+  const provider = resolved.provider
+  const ignoredOptions = []
+  if (hand !== 'agy' && String(args.provider || '').trim()) ignoredOptions.push('provider')
+  if (hand !== 'gemini' && args.agentMode !== undefined) ignoredOptions.push('agentMode')
+
+  const mapped = {
+    opencode: write ? { auto: true } : {},
+    agy: { mode: write ? 'accept-edits' : 'plan' },
+    claude: { permissionMode: write ? 'acceptEdits' : 'plan' },
+    codex: { sandbox: write ? 'workspace-write' : 'read-only' },
+    gemini: {},
+  }
+
+  return {
+    hand,
+    write,
+    readOnly,
+    model,
+    provider,
+    hasModelPrefix: resolved.hasPrefix,
+    restModel: resolved.restModel,
+    ignoredOptions: [...new Set(ignoredOptions)],
+    mapped,
+    effective: { hand, model, write, readOnly, provider },
+  }
 }
 
 // key 优先级：环境变量 > ~/.dsh/secrets/gemini-key.txt。
@@ -1373,6 +1492,24 @@ export function nextAsyncDelivery(record, result, now = Date.now(), delays = ASY
   return { delivery: 'retrying', attempts: attempts + 1, retryAt: now + delayMs, delayMs, exhausted: false }
 }
 
+// 投递结果落到 record 上：no-agent 是不可重试的终态，保留累计 attempts；
+// 其余结果仍走 nextAsyncDelivery。纯逻辑抽出来，测试可直接构造 job.delivery='no-agent'。
+export function applyAsyncDeliveryOutcome(record, job, ok) {
+  const next =
+    job?.delivery === 'no-agent'
+      ? {
+          delivery: 'no-agent',
+          attempts: Math.max(0, Number(record?.deliveryAttempts ?? 0) || 0),
+          retryAt: 0,
+          delayMs: 0,
+          exhausted: false,
+        }
+      : nextAsyncDelivery(record, ok ? 'sent' : 'failed')
+  record.delivery = next.delivery
+  record.deliveryAttempts = next.attempts
+  return next
+}
+
 // 并发闸门：同时最多跑 limit 个，多的排队（先进先出）。
 // 提成模块级是为了能单测：并发上限、排队顺序、失败不卡队列。
 // run(start, key) 的第二参数是调用方的稳定标识（异步任务传 jobId）；
@@ -1667,6 +1804,7 @@ export function resolveOpenFolder(knownCwds, wanted) {
 //     GEMINI_API_KEY / GEMINI_MODEL）。
 
 export const AGY_PROVIDERS_FILE = path.join(os.homedir(), '.dsh', 'hands-providers.json')
+export const HANDS_PROVIDERS_FILE = AGY_PROVIDERS_FILE
 export const AGY_PROFILES_ROOT = path.join(os.homedir(), '.dsh', 'agy-profiles')
 export const CC_SWITCH_DB = path.join(os.homedir(), '.cc-switch', 'cc-switch.db')
 
@@ -1686,30 +1824,92 @@ function agyClean(value) {
   return String(value ?? '').trim()
 }
 
-function normalizeAgyProvider(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
-  return {
-    baseUrl: agyClean(entry.baseUrl),
-    model: agyClean(entry.model),
-    apiKeyEnv: agyClean(entry.apiKeyEnv) || 'GEMINI_API_KEY',
-  }
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
 
-// 供应商配置读取：文件缺 / 文件坏 / 没有条目 → 只留 official，不影响插件启动。
-export function readAgyProviders(file = AGY_PROVIDERS_FILE) {
-  const providers = { official: normalizeAgyProvider({}) }
+function singleObjectKey(obj) {
+  if (!isPlainObject(obj)) return ''
+  const keys = Object.keys(obj)
+  return keys.length === 1 ? agyClean(keys[0]) : ''
+}
+
+function normalizeHandProvider(hand, entry) {
+  if (!isPlainObject(entry)) return null
+  const base = {
+    baseUrl: agyClean(entry.baseUrl || entry.baseURL),
+    model: agyClean(entry.model),
+    apiKey: agyClean(entry.apiKey),
+  }
+  if (hand === 'agy') {
+    return {
+      ...base,
+      apiKeyEnv: agyClean(entry.apiKeyEnv) || 'GEMINI_API_KEY',
+    }
+  }
+  if (hand === 'claude') {
+    return {
+      ...base,
+      apiKeyEnv: agyClean(entry.apiKeyEnv),
+      authToken: agyClean(entry.authToken),
+      authTokenEnv: agyClean(entry.authTokenEnv),
+      env: isPlainObject(entry.env) ? { ...entry.env } : null,
+    }
+  }
+  if (hand === 'opencode') {
+    return {
+      ...base,
+      apiKeyEnv: agyClean(entry.apiKeyEnv),
+      package: agyClean(entry.package) || '@opencode/ai/providers/openai-compatible',
+      settings: isPlainObject(entry.settings) ? { ...entry.settings } : null,
+      models: isPlainObject(entry.models) ? { ...entry.models } : null,
+      config: isPlainObject(entry.config) ? { ...entry.config } : null,
+    }
+  }
+  return base
+}
+
+function normalizeAgyProvider(entry) {
+  return normalizeHandProvider('agy', entry)
+}
+
+// 按手读取供应商注册表：
+// - agy：兼容顶层旧格式（跳过保留键 hands），并合并 hands.agy（同名以 hands.agy 优先）。
+// - claude / opencode：读 hands.<hand>。
+// - official 始终存在且不可覆盖；文件缺 / 文件坏时仅留 official。
+export function readHandProviders(hand, file = AGY_PROVIDERS_FILE) {
+  const key = agyClean(hand).toLowerCase()
+  const providers = { official: normalizeHandProvider(key, {}) }
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [name, entry] of Object.entries(raw)) {
-        const norm = normalizeAgyProvider(entry)
-        if (norm && agyClean(name)) providers[agyClean(name)] = norm
+    if (isPlainObject(raw)) {
+      if (key === 'agy') {
+        for (const [name, entry] of Object.entries(raw)) {
+          const cleanName = agyClean(name)
+          if (!cleanName || cleanName === 'hands' || cleanName.toLowerCase() === 'official') continue
+          const norm = normalizeHandProvider('agy', entry)
+          if (norm) providers[cleanName] = norm
+        }
+      }
+      const group = raw.hands && isPlainObject(raw.hands) ? raw.hands[key] : null
+      if (isPlainObject(group)) {
+        for (const [name, entry] of Object.entries(group)) {
+          const cleanName = agyClean(name)
+          if (!cleanName || cleanName.toLowerCase() === 'official') continue
+          const norm = normalizeHandProvider(key, entry)
+          if (norm) providers[cleanName] = norm
+        }
       }
     }
   } catch {
     /* 没有文件 / 坏文件：只留 official */
   }
   return providers
+}
+
+// 供应商配置读取：文件缺 / 文件坏 / 没有条目 → 只留 official，不影响插件启动。
+export function readAgyProviders(file = AGY_PROVIDERS_FILE) {
+  return readHandProviders('agy', file)
 }
 
 // 供应商配置文件不存在时写一份示例（结构同用户给的示例）；已存在不覆盖。
@@ -1773,21 +1973,32 @@ export function readCcSwitchAgyEnv(file = CC_SWITCH_DB, preferredName = '') {
   return out
 }
 
+function formatConfiguredProviders(providers) {
+  const names = Object.keys(providers || { official: {} })
+  return names.length ? names.join(', ') : 'official'
+}
+
 // 第三方供应商的凭证：{ name, baseUrl, apiKey, model }
-// 缺 key → 抛清晰错误（别静默跑官方）；不认识的 provider → 抛错。
+// 缺 key → 抛清晰错误（别静默跑官方）；不认识的 provider → 抛错并列出已配置供应商。
 export function resolveAgyProviderCredentials(provider, providers = readAgyProviders(), ccSwitchEnv = {}) {
-  const name = agyClean(provider) || 'official'
-  const entry = (providers && providers[name]) || null
-  if (!entry) throw new Error(`未知 agy 供应商「${name}」：请先在 ${AGY_PROVIDERS_FILE} 里添加`)
+  const rawName = agyClean(provider)
+  const name = !rawName || rawName.toLowerCase() === 'official' ? 'official' : rawName
+  const entry = (providers && Object.hasOwn(providers, name) && providers[name]) || null
+  if (!entry) {
+    throw new Error(
+      `未知 agy 供应商「${name}」：已配置供应商 [${formatConfiguredProviders(providers)}]，请先在 ${AGY_PROVIDERS_FILE} 里添加`,
+    )
+  }
   if (name === 'official') return { name, baseUrl: '', apiKey: '', model: '' }
   const apiKeyEnv = entry.apiKeyEnv || 'GEMINI_API_KEY'
   const apiKey =
+    agyClean(entry.apiKey) ||
     agyClean(process.env[apiKeyEnv]) ||
     agyClean(ccSwitchEnv[apiKeyEnv]) ||
     agyClean(ccSwitchEnv.GEMINI_API_KEY)
   if (!apiKey) {
     throw new Error(
-      `agy 供应商「${name}」缺 API key：请设置环境变量 ${apiKeyEnv}，或在 cc-switch 的 app_type='agy' 提供商里填 GEMINI_API_KEY`,
+      `agy 供应商「${name}」缺 API key：请设置环境变量 ${apiKeyEnv}（或在配置里填 apiKey），或在 cc-switch 的 app_type='agy' 提供商里填 GEMINI_API_KEY`,
     )
   }
   return {
@@ -1825,15 +2036,548 @@ export function writeAgyProviderSettings(provider, model, profilesRoot = AGY_PRO
 export function agyProviderContext(provider, opts = {}) {
   ensureAgyProvidersFile(opts.providersFile)
   const providers = readAgyProviders(opts.providersFile)
-  const name = agyClean(provider) || 'official'
+  const rawName = agyClean(provider)
+  const name = !rawName || rawName.toLowerCase() === 'official' ? 'official' : rawName
   if (name === 'official') return { provider: 'official', env: null, settingsFile: null }
   const ccSwitch = readCcSwitchAgyEnv(opts.ccSwitchFile, providers[name] ? name : '')
   const cred = resolveAgyProviderCredentials(name, providers, ccSwitch)
   const settingsFile = writeAgyProviderSettings(name, cred.model, opts.profilesRoot)
-  const env = {}
-  if (cred.baseUrl) env.GOOGLE_GEMINI_BASE_URL = cred.baseUrl
-  env.GEMINI_API_KEY = cred.apiKey
+  const env = {
+    GOOGLE_GEMINI_BASE_URL: cred.baseUrl || '',
+    GEMINI_API_KEY: cred.apiKey,
+  }
   return { provider: name, env, settingsFile, credentials: cred }
+}
+
+const PREFIX_ENABLED_HANDS = new Set(['agy', 'claude', 'opencode'])
+
+export function opencodeProviderId(name) {
+  const sanitized = agyClean(name).replace(/[^\w-]+/g, '_') || 'provider'
+  return `dsh_${sanitized}`
+}
+
+export function splitModelProviderPrefix(rawModel) {
+  const raw = agyClean(rawModel)
+  const slash = raw.indexOf('/')
+  if (slash < 0) return { hasPrefix: false, prefix: '', model: raw }
+  return {
+    hasPrefix: true,
+    prefix: raw.slice(0, slash).trim(),
+    model: raw.slice(slash + 1).trim(),
+  }
+}
+
+// 按「model 首段 / 前缀」解析供应商与实际传给 CLI 的 model id。
+// - 仅对 agy / claude / opencode 启用前缀解析；codex / gemini 原样返回。
+// - 未带 `/`：走官方默认（agy 仍支持显式 explicitProvider）。
+// - 带 `/`：切第一个 `/`：
+//   - opencode 仅当首段命中 hands.opencode 注册表（或 official）时按供应商注入；未命中则整串作为 opencode 原生 provider/model 透传。
+//   - agy / claude 首段未命中注册表时明确报错并列出该手已配置供应商。
+// - 自定义供应商下不套手默认 model（defaultModel 仅在官方且未指定 model 时兜底）。
+export function resolveHandModelSpec(hand, rawModel, { explicitProvider = '', defaultModel = '', providersFile } = {}) {
+  const key = agyClean(hand).toLowerCase()
+  const fallback = agyClean(defaultModel)
+  if (!PREFIX_ENABLED_HANDS.has(key)) {
+    return {
+      provider: '',
+      model: agyClean(rawModel) || fallback,
+      hasPrefix: false,
+      restModel: '',
+      entry: null,
+    }
+  }
+
+  const parsed = splitModelProviderPrefix(rawModel)
+  if (parsed.hasPrefix) {
+    const providers = readHandProviders(key, providersFile)
+    const isOfficial = parsed.prefix.toLowerCase() === 'official'
+    const hasConfigured = Boolean(parsed.prefix && Object.hasOwn(providers, parsed.prefix))
+    if (isOfficial) {
+      return {
+        provider: key === 'agy' ? 'official' : '',
+        model: parsed.model || fallback,
+        hasPrefix: true,
+        restModel: parsed.model,
+        entry: providers.official,
+      }
+    }
+    if (!hasConfigured) {
+      if (key === 'opencode') {
+        return {
+          provider: '',
+          model: agyClean(rawModel),
+          hasPrefix: false,
+          restModel: '',
+          entry: null,
+        }
+      }
+      throw new Error(
+        `未知 ${key} 供应商「${parsed.prefix || '(empty)'}」：已配置供应商 [${formatConfiguredProviders(providers)}]，请先在 ${providersFile || AGY_PROVIDERS_FILE} 里添加`,
+      )
+    }
+    const entry = providers[parsed.prefix]
+    if (key === 'opencode') {
+      const modelId = parsed.model || entry.model || singleObjectKey(entry.models)
+      return {
+        provider: parsed.prefix,
+        model: modelId ? `${opencodeProviderId(parsed.prefix)}/${modelId}` : '',
+        hasPrefix: true,
+        restModel: parsed.model,
+        entry,
+      }
+    }
+    return {
+      provider: parsed.prefix,
+      model: parsed.model || entry.model || '',
+      hasPrefix: true,
+      restModel: parsed.model,
+      entry,
+    }
+  }
+
+  if (key === 'agy') {
+    const rawProv = agyClean(explicitProvider)
+    const prov = !rawProv || rawProv.toLowerCase() === 'official' ? 'official' : rawProv
+    if (prov !== 'official') {
+      const providers = readHandProviders('agy', providersFile)
+      if (!Object.hasOwn(providers, prov)) {
+        throw new Error(
+          `未知 agy 供应商「${prov}」：已配置供应商 [${formatConfiguredProviders(providers)}]，请先在 ${providersFile || AGY_PROVIDERS_FILE} 里添加`,
+        )
+      }
+      const entry = providers[prov]
+      return {
+        provider: prov,
+        model: parsed.model || entry.model || '',
+        hasPrefix: false,
+        restModel: parsed.model,
+        entry,
+      }
+    }
+    return {
+      provider: 'official',
+      model: parsed.model || fallback,
+      hasPrefix: false,
+      restModel: parsed.model,
+      entry: null,
+    }
+  }
+
+  return {
+    provider: '',
+    model: parsed.model || fallback,
+    hasPrefix: false,
+    restModel: parsed.model,
+    entry: null,
+  }
+}
+
+function resolveEntrySecret(hand, name, entry) {
+  const apiKey = agyClean(entry?.apiKey)
+  if (apiKey) return { key: apiKey, authType: 'apiKey' }
+  const authToken = hand === 'claude' ? agyClean(entry?.authToken) : ''
+  if (authToken) return { key: authToken, authType: 'authToken' }
+
+  const apiKeyEnv = agyClean(entry?.apiKeyEnv)
+  if (apiKeyEnv) {
+    const fromEnv = agyClean(process.env[apiKeyEnv])
+    if (fromEnv) return { key: fromEnv, authType: 'apiKey' }
+  }
+  const authTokenEnv = hand === 'claude' ? agyClean(entry?.authTokenEnv) : ''
+  if (authTokenEnv) {
+    const fromEnv = agyClean(process.env[authTokenEnv])
+    if (fromEnv) return { key: fromEnv, authType: 'authToken' }
+  }
+
+  if (apiKeyEnv || authTokenEnv) {
+    const missingEnvs = [apiKeyEnv, authTokenEnv].filter(Boolean).join(' / ')
+    throw new Error(`${hand} 供应商「${name}」缺密钥：请设置环境变量 ${missingEnvs}，或在配置里填写 apiKey`)
+  }
+  throw new Error(
+    hand === 'claude'
+      ? `claude 供应商「${name}」缺密钥配置：请填写 apiKey / apiKeyEnv / authTokenEnv`
+      : `${hand} 供应商「${name}」缺密钥配置：请填写 apiKey 或 apiKeyEnv`,
+  )
+}
+
+// 统一供应商上下文构建（支持 agy / claude / opencode）：
+// - official / 无前缀 → { provider, model, env: null, settingsFile: null, standalone: false }
+// - 第三方供应商 → 校验 baseUrl / key，返回对应子进程 env / settingsFile / standalone / CLI model。
+export function handProviderContext(hand, rawModel, opts = {}) {
+  const key = agyClean(hand).toLowerCase()
+  const spec = resolveHandModelSpec(key, rawModel, {
+    explicitProvider: opts.explicitProvider,
+    defaultModel: opts.defaultModel,
+    providersFile: opts.providersFile,
+  })
+  if (!spec.provider || spec.provider === 'official') {
+    return {
+      provider: key === 'agy' ? 'official' : '',
+      model: spec.model,
+      bareModel: spec.model,
+      hasPrefix: spec.hasPrefix,
+      restModel: spec.restModel,
+      env: null,
+      settingsFile: null,
+      standalone: false,
+      credentials: null,
+    }
+  }
+
+  if (key === 'agy') {
+    const ctx = agyProviderContext(spec.provider, opts)
+    return {
+      provider: ctx.provider,
+      model: spec.model || ctx.credentials?.model || '',
+      bareModel: spec.model || ctx.credentials?.model || '',
+      hasPrefix: spec.hasPrefix,
+      restModel: spec.restModel,
+      env: ctx.env,
+      settingsFile: ctx.settingsFile,
+      standalone: false,
+      credentials: ctx.credentials,
+    }
+  }
+
+  const entry = spec.entry || {}
+  const providersFile = opts.providersFile || AGY_PROVIDERS_FILE
+  if (!entry.baseUrl) {
+    throw new Error(`${key} 供应商「${spec.provider}」缺 baseUrl：请在 ${providersFile} 里填写 baseUrl`)
+  }
+  const secret = resolveEntrySecret(key, spec.provider, entry)
+
+  if (key === 'claude') {
+    const env = {
+      ANTHROPIC_BASE_URL: entry.baseUrl,
+      CLAUDE_CODE_USE_BEDROCK: '',
+      CLAUDE_CODE_USE_VERTEX: '',
+    }
+    if (secret.authType === 'authToken') {
+      env.ANTHROPIC_AUTH_TOKEN = secret.key
+      env.ANTHROPIC_API_KEY = ''
+    } else {
+      env.ANTHROPIC_API_KEY = secret.key
+      env.ANTHROPIC_AUTH_TOKEN = ''
+    }
+    if (spec.model) env.ANTHROPIC_MODEL = spec.model
+    if (entry.env) {
+      for (const [k, v] of Object.entries(entry.env)) {
+        if (v !== undefined && v !== null) env[k] = String(v)
+      }
+    }
+    return {
+      provider: spec.provider,
+      model: spec.model,
+      bareModel: spec.model,
+      hasPrefix: spec.hasPrefix,
+      restModel: spec.restModel,
+      env,
+      settingsFile: null,
+      standalone: false,
+      credentials: { name: spec.provider, baseUrl: entry.baseUrl, model: spec.model },
+    }
+  }
+
+  if (key === 'opencode') {
+    const modelId = spec.restModel || entry.model || singleObjectKey(entry.models)
+    if (!modelId) {
+      throw new Error(
+        `opencode 供应商「${spec.provider}」无法确定模型：请在 model 里写 "${spec.provider}/<modelId>"，或在配置里填写 model`,
+      )
+    }
+    const id = opencodeProviderId(spec.provider)
+    const bareModelId = modelId.replace(/#.*$/, '')
+    const models = { ...(entry.models || {}) }
+    if (bareModelId && !Object.hasOwn(models, bareModelId)) {
+      models[bareModelId] = { name: bareModelId }
+    }
+    const config = {
+      providers: {
+        [id]: {
+          ...(entry.config || {}),
+          name: spec.provider,
+          package: entry.package || '@opencode/ai/providers/openai-compatible',
+          settings: {
+            baseURL: entry.baseUrl,
+            apiKey: secret.key,
+            ...(entry.settings || {}),
+          },
+          models,
+        },
+      },
+    }
+    const cliModel = `${id}/${modelId}`
+    return {
+      provider: spec.provider,
+      model: cliModel,
+      bareModel: modelId,
+      hasPrefix: spec.hasPrefix,
+      restModel: spec.restModel,
+      env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) },
+      settingsFile: null,
+      standalone: true,
+      credentials: { name: spec.provider, baseUrl: entry.baseUrl, model: modelId },
+    }
+  }
+
+  throw new Error(`暂不支持 ${key} 的供应商配置`)
+}
+
+// ── 供应商配置读写与 HTTP CRUD 辅助（只做增删改查，不改解析逻辑）────────────────
+const PROVIDER_CRUD_HANDS = new Set(['agy', 'claude', 'opencode'])
+
+function providerHttpError(statusCode, message) {
+  const err = new Error(message)
+  err.statusCode = statusCode
+  return err
+}
+
+export function maskApiKey(secret) {
+  const raw = agyClean(secret)
+  if (!raw) return ''
+  if (raw.length <= 8) return '****'
+  return `${raw.slice(0, 3)}****${raw.slice(-4)}`
+}
+
+function formatProviderBackupStamp(date = new Date()) {
+  const pad = (n, len = 2) => String(n).padStart(len, '0')
+  return (
+    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-` +
+    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`
+  )
+}
+
+function validateCrudHand(hand) {
+  const key = agyClean(hand).toLowerCase()
+  if (!PROVIDER_CRUD_HANDS.has(key)) {
+    throw providerHttpError(400, 'hand 只允许 agy / claude / opencode')
+  }
+  return key
+}
+
+function validateCrudName(name) {
+  const clean = agyClean(name)
+  if (!clean) throw providerHttpError(400, 'name 不能为空')
+  if (clean.includes('/')) throw providerHttpError(400, 'name 不能包含 /')
+  if (clean.toLowerCase() === 'official') throw providerHttpError(400, 'name 不能为保留名 official')
+  if (/\s/.test(clean)) throw providerHttpError(400, 'name 不能包含空白字符')
+  return clean
+}
+
+function validateCrudBaseUrl(baseUrl) {
+  const clean = agyClean(baseUrl)
+  if (clean && !/^https?:\/\//i.test(clean)) {
+    throw providerHttpError(400, 'baseUrl 必须以 http:// 或 https:// 开头')
+  }
+  return clean
+}
+
+function parseCrudOptionalObject(value, fieldName) {
+  if (value === undefined) return { provided: false, value: null }
+  if (value === null || value === '') return { provided: true, value: null }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return { provided: true, value: null }
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (!isPlainObject(parsed)) throw new Error('not object')
+      return { provided: true, value: parsed }
+    } catch {
+      throw providerHttpError(400, `${fieldName} 必须是有效的 JSON 对象`)
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw providerHttpError(400, `${fieldName} 必须是 JSON 对象`)
+  }
+  return { provided: true, value: { ...value } }
+}
+
+function readRawProvidersDocument(file = AGY_PROVIDERS_FILE) {
+  if (!fs.existsSync(file)) return {}
+  const text = fs.readFileSync(file, 'utf8')
+  if (!text.trim()) return {}
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (err) {
+    throw providerHttpError(500, `配置文件 JSON 解析失败（${file}）：${err?.message || err}`)
+  }
+  if (!isPlainObject(parsed)) {
+    throw providerHttpError(500, `配置文件根节点必须是 JSON 对象（${file}）`)
+  }
+  return parsed
+}
+
+export function writeProvidersFileAtomic(file = AGY_PROVIDERS_FILE, doc = {}) {
+  const dir = path.dirname(file)
+  fs.mkdirSync(dir, { recursive: true })
+  let backupFile = ''
+  if (fs.existsSync(file)) {
+    const baseStamp = formatProviderBackupStamp()
+    backupFile = `${file}.bak-${baseStamp}`
+    let seq = 1
+    while (fs.existsSync(backupFile)) {
+      backupFile = `${file}.bak-${baseStamp}-${seq}`
+      seq += 1
+    }
+    fs.copyFileSync(file, backupFile)
+  }
+  const tmpFile = path.join(
+    dir,
+    `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  )
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(doc, null, 2) + '\n', 'utf8')
+    fs.renameSync(tmpFile, file)
+  } finally {
+    if (fs.existsSync(tmpFile)) {
+      try {
+        fs.unlinkSync(tmpFile)
+      } catch {
+        /* 清理残留临时文件 */
+      }
+    }
+  }
+  return { file, backupFile }
+}
+
+function formatProviderUiItem(name, rawEntry, scope) {
+  const entry = isPlainObject(rawEntry) ? rawEntry : {}
+  const rawApiKey = agyClean(entry.apiKey)
+  const rawAuthToken = agyClean(entry.authToken)
+  const apiKeyEnv = agyClean(entry.apiKeyEnv)
+  const authTokenEnv = agyClean(entry.authTokenEnv)
+  const keyMode = rawApiKey
+    ? 'apiKey'
+    : apiKeyEnv
+      ? 'apiKeyEnv'
+      : rawAuthToken
+        ? 'authToken'
+        : authTokenEnv
+          ? 'authTokenEnv'
+          : 'none'
+  return {
+    name,
+    baseUrl: agyClean(entry.baseUrl || entry.baseURL),
+    apiKey: maskApiKey(rawApiKey),
+    hasApiKey: Boolean(rawApiKey),
+    apiKeyEnv,
+    hasAuthToken: Boolean(rawAuthToken),
+    authTokenEnv,
+    keyMode,
+    model: agyClean(entry.model),
+    env: isPlainObject(entry.env) ? { ...entry.env } : null,
+    config: isPlainObject(entry.config) ? { ...entry.config } : null,
+    scope,
+  }
+}
+
+export function listHandProvidersForUi(hand, file = AGY_PROVIDERS_FILE) {
+  const key = validateCrudHand(hand)
+  const raw = readRawProvidersDocument(file)
+  const effective = readHandProviders(key, file)
+  const handsGroup = isPlainObject(raw.hands) && isPlainObject(raw.hands[key]) ? raw.hands[key] : {}
+  const items = []
+  for (const name of Object.keys(effective)) {
+    if (name.toLowerCase() === 'official') continue
+    const inHands = Object.hasOwn(handsGroup, name)
+    const rawEntry = inHands
+      ? handsGroup[name]
+      : key === 'agy' && Object.hasOwn(raw, name)
+        ? raw[name]
+        : effective[name]
+    items.push(formatProviderUiItem(name, rawEntry, inHands ? 'hands' : 'legacy'))
+  }
+  return { ok: true, hand: key, file, providers: items }
+}
+
+export function saveHandProviderEntry(body = {}, file = AGY_PROVIDERS_FILE) {
+  const hand = validateCrudHand(body.hand)
+  const name = validateCrudName(body.name)
+  const baseUrl = validateCrudBaseUrl(body.baseUrl)
+  const model = agyClean(body.model)
+  const apiKeyEnv = agyClean(body.apiKeyEnv)
+  if (apiKeyEnv && /\s/.test(apiKeyEnv)) {
+    throw providerHttpError(400, 'apiKeyEnv 不能包含空白字符')
+  }
+  const envParsed = parseCrudOptionalObject(body.env, 'env')
+  const configParsed = parseCrudOptionalObject(body.config, 'config')
+
+  const raw = readRawProvidersDocument(file)
+  const nextDoc = { ...raw }
+  const nextHands = isPlainObject(raw.hands) ? { ...raw.hands } : {}
+  const prevGroup = isPlainObject(nextHands[hand]) ? nextHands[hand] : {}
+  const nextGroup = { ...prevGroup }
+
+  const inHands = Object.hasOwn(prevGroup, name) && isPlainObject(prevGroup[name]) ? prevGroup[name] : null
+  const legacyTop =
+    hand === 'agy' && Object.hasOwn(raw, name) && isPlainObject(raw[name]) ? raw[name] : null
+  const existing = inHands || legacyTop || null
+
+  const incomingApiKey = agyClean(body.apiKey)
+  const existingApiKey = agyClean(existing?.apiKey)
+  const finalApiKey =
+    existingApiKey && incomingApiKey === maskApiKey(existingApiKey) ? existingApiKey : incomingApiKey
+
+  const entry = existing ? { ...existing } : {}
+  if (baseUrl) entry.baseUrl = baseUrl
+  else delete entry.baseUrl
+  delete entry.baseURL
+
+  if (finalApiKey) entry.apiKey = finalApiKey
+  else delete entry.apiKey
+
+  if (apiKeyEnv) entry.apiKeyEnv = apiKeyEnv
+  else delete entry.apiKeyEnv
+
+  if (model) entry.model = model
+  else delete entry.model
+
+  if (envParsed.provided) {
+    if (envParsed.value && Object.keys(envParsed.value).length) entry.env = envParsed.value
+    else delete entry.env
+  }
+  if (configParsed.provided) {
+    if (configParsed.value && Object.keys(configParsed.value).length) entry.config = configParsed.value
+    else delete entry.config
+  }
+
+  nextGroup[name] = entry
+  nextHands[hand] = nextGroup
+  nextDoc.hands = nextHands
+
+  const { backupFile } = writeProvidersFileAtomic(file, nextDoc)
+  return {
+    ok: true,
+    hand,
+    name,
+    updated: Boolean(inHands),
+    backupFile,
+    provider: formatProviderUiItem(name, entry, 'hands'),
+  }
+}
+
+export function deleteHandProviderEntry(body = {}, file = AGY_PROVIDERS_FILE) {
+  const hand = validateCrudHand(body.hand)
+  const name = validateCrudName(body.name)
+  const raw = readRawProvidersDocument(file)
+  const prevHands = isPlainObject(raw.hands) ? raw.hands : {}
+  const prevGroup = isPlainObject(prevHands[hand]) ? prevHands[hand] : {}
+  if (!Object.hasOwn(prevGroup, name)) {
+    if (hand === 'agy' && Object.hasOwn(raw, name)) {
+      throw providerHttpError(400, `「${name}」是顶层旧格式条目，不在 hands.agy 下；为保留兼容请手动编辑文件`)
+    }
+    throw providerHttpError(404, `找不到 ${hand} 供应商「${name}」`)
+  }
+  const nextDoc = { ...raw }
+  const nextHands = { ...prevHands }
+  const nextGroup = { ...prevGroup }
+  delete nextGroup[name]
+  nextHands[hand] = nextGroup
+  nextDoc.hands = nextHands
+
+  const { backupFile } = writeProvidersFileAtomic(file, nextDoc)
+  return { ok: true, hand, name, backupFile }
 }
 
 // ── 会话守卫（hoist 到模块顶层，测试直接 import 这些纯逻辑）───────────────────────
@@ -3663,11 +4407,7 @@ export function apply(ctx, config = {}) {
       job.deliveryError = String(error?.message ?? error).slice(0, 400)
       ok = false
     }
-    const next = job.delivery === 'no-agent'
-      ? { delivery: 'no-agent', attempts, retryAt: 0, delayMs: 0, exhausted: false }
-      : nextAsyncDelivery(record, ok ? 'sent' : 'failed')
-    record.delivery = next.delivery
-    record.deliveryAttempts = next.attempts
+    const next = applyAsyncDeliveryOutcome(record, job, ok)
     record.deliveryError = ok ? '' : job.deliveryError || record.deliveryError || ''
     record.deliveredAt = ok ? job.deliveredAt || new Date().toISOString() : record.deliveredAt || ''
     if (next.delivery === 'retrying') {
@@ -3828,6 +4568,8 @@ export function apply(ctx, config = {}) {
         ok: false,
         ms: Math.max(0, Date.now() - Date.parse(live.startedAt)),
         output: String(live.output || '').slice(-20000),
+        // 运行中也带语义分块；总量限 200 / 每块 4KB（capBlocks）
+        ...(Array.isArray(live.blocks) ? { blocks: capBlocks(markNonTextBlocks(live.blocks, live.hand)) } : {}),
       })
     }
     const entry = panel.jobs.find((job) => String(job.id || '') === String(id || ''))
@@ -3835,7 +4577,7 @@ export function apply(ctx, config = {}) {
       ? clean({
           ...entry,
           output: readJobText(entry),
-          ...(Array.isArray(entry.blocks) ? { blocks: markNonTextBlocks(entry.blocks, entry.hand) } : {}),
+          ...(Array.isArray(entry.blocks) ? { blocks: capBlocks(markNonTextBlocks(entry.blocks, entry.hand)) } : {}),
         })
       : null
   }
@@ -4742,6 +5484,35 @@ export function apply(ctx, config = {}) {
               }
             }
 
+            if (u.pathname === '/dsh-hands/providers') {
+              if (req.method && req.method !== 'GET') return fail(405, 'GET only')
+              try {
+                return send(200, listHandProvidersForUi(String(u.searchParams.get('hand') || '')))
+              } catch (e) {
+                return fail(e?.statusCode || 500, e)
+              }
+            }
+
+            if (u.pathname === '/dsh-hands/providers/save') {
+              if (req.method !== 'POST') return fail(405, 'POST only')
+              try {
+                const body = parseBody(await readBody(req))
+                return send(200, saveHandProviderEntry(body))
+              } catch (e) {
+                return fail(e?.statusCode || 500, e)
+              }
+            }
+
+            if (u.pathname === '/dsh-hands/providers/delete') {
+              if (req.method !== 'POST') return fail(405, 'POST only')
+              try {
+                const body = parseBody(await readBody(req))
+                return send(200, deleteHandProviderEntry(body))
+              } catch (e) {
+                return fail(e?.statusCode || 500, e)
+              }
+            }
+
             return send(404, { error: 'unknown path' })
           } catch (e) {
             return send(500, { error: String(e?.message ?? e) })
@@ -4780,11 +5551,20 @@ export function apply(ctx, config = {}) {
             'index, so the same name always resumes the same agy conversation; the first call with a new name starts one. ' +
             'Prefer this over raw conversationId for anything you will come back to.',
         },
+        ticket: {
+          type: 'string',
+          description:
+            'Value returned by issue_new_session_ticket. Only needed when sessionMode is "new", or when this directory already has other sessions and you are creating a new one.',
+        },
         continueLast: {
           type: 'boolean',
           description: 'Continue the most recent agy conversation instead of starting a new one.',
         },
-        model: { type: 'string', description: 'Model id for this run, e.g. "claude-sonnet-4.6". Omit for the default.' },
+        model: {
+          type: 'string',
+          description:
+            'Model id for this run, e.g. "claude-sonnet-4.6" or "<provider>/<model>" from ~/.dsh/hands-providers.json. Omit for the default.',
+        },
         provider: {
           type: 'string',
           description:
@@ -4840,8 +5620,10 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const prompt = String(args?.prompt ?? '')
       if (!prompt.trim()) throw new Error('prompt is required')
-      // 第三方供应商：缺 key 等问题在跑活前抛清晰错误，别等跑完才报
-      const providerCtx = agyProviderContext(args?.provider)
+      // 第三方供应商：缺 key 等问题在跑活前抛清晰错误，别等跑完才报；model 前缀优先于 provider 参数
+      const providerCtx = handProviderContext('agy', args?.model, { explicitProvider: args?.provider })
+      const cliModel = providerCtx.hasPrefix ? providerCtx.restModel : agyClean(args?.model)
+      const dispatchModel = cliModel || providerCtx.model || ''
       const runCwd = resolveRunCwd(args, exec)
       const label = typeof args?.session === 'string' ? args.session.trim() : ''
       // 入队前完成守卫/票据核销；真正的会话 id 在 perform 里重读最新索引。
@@ -4865,7 +5647,7 @@ export function apply(ctx, config = {}) {
       const resumeId = resume.id || (args?.conversationId ? String(args.conversationId) : '')
       if (resumeId) argv.push('--conversation', resumeId)
       else if (args?.continueLast) argv.push('--continue')
-      if (args?.model) argv.push('--model', String(args.model))
+      if (cliModel) argv.push('--model', cliModel)
       if (args?.effort) argv.push('--effort', String(args.effort))
       if (args?.mode) argv.push('--mode', String(args.mode))
       if (args?.agent) argv.push('--agent', String(args.agent))
@@ -4889,7 +5671,7 @@ export function apply(ctx, config = {}) {
         session: label,
         conversationId: resumeId,
         cwd: runCwd,
-        model: args?.model || '',
+        model: dispatchModel,
       })
       const result = await runProcess(bin, argv, {
         cwd: runCwd,
@@ -4986,7 +5768,7 @@ export function apply(ctx, config = {}) {
           conversationId: plannedSession.id || String(args?.conversationId || ''),
           sessionKey: sessionKeyOf('agy', args?.session, Date.now(), plannedSession.id || args?.conversationId || jobId),
           cwd: runCwd,
-          model: String(args?.model || ''),
+          model: dispatchModel,
           prompt,
           startedAt: Date.now(),
           delivery: 'pending',
@@ -5270,6 +6052,11 @@ export function apply(ctx, config = {}) {
           description:
             'A stable name for this line of work. The same name always resumes the same codex conversation; ' +
             'the first call with a new name starts one. Omit for a throwaway one-shot run.',
+        },
+        ticket: {
+          type: 'string',
+          description:
+            'Value returned by issue_new_session_ticket. Only needed when sessionMode is "new", or when this directory already has other sessions and you are creating a new one.',
         },
         resumeLast: {
           type: 'boolean',
@@ -5608,7 +6395,16 @@ export function apply(ctx, config = {}) {
             'A stable name for this line of work. The same name resumes the same conversation; ' +
             'the first call with a new name starts one. Omit for a throwaway run.',
         },
-        model: { type: 'string', description: 'Model id override, e.g. "claude-opus-4-6". Omit to use ~/.claude/settings.json.' },
+        ticket: {
+          type: 'string',
+          description:
+            'Value returned by issue_new_session_ticket. Only needed when sessionMode is "new", or when this directory already has other sessions and you are creating a new one.',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Model id override, e.g. "claude-opus-4-6" or "<provider>/<model>" from ~/.dsh/hands-providers.json. Omit to use ~/.claude/settings.json.',
+        },
         permissionMode: {
           type: 'string',
           enum: ['plan', 'acceptEdits', 'auto'],
@@ -5656,6 +6452,8 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const prompt = String(args?.prompt ?? '')
       if (!prompt.trim()) throw new Error('prompt is required')
+      const providerCtx = handProviderContext('claude', args?.model)
+      const effectiveModel = providerCtx.model
 
       const index = readHandSessionIndex('claude')
       const name = args?.session ? String(args.session) : ''
@@ -5672,7 +6470,7 @@ export function apply(ctx, config = {}) {
         write: args?.permissionMode === 'acceptEdits' || args?.permissionMode === 'auto',
         session: name,
         cwd: runCwd,
-        model: args?.model || '',
+        model: effectiveModel,
       }
       let run = null
       let forcedDispatchId = ''
@@ -5723,6 +6521,7 @@ export function apply(ctx, config = {}) {
         runProcess(claudeBin, argv, {
           cwd: resolveRunCwd(args, exec),
           timeoutSec: effTimeout(args),
+          env: providerCtx.env,
           onChunk: run.push,
           onSpawn: (child) => trackProc(run.id, child, run),
         })
@@ -5744,7 +6543,7 @@ export function apply(ctx, config = {}) {
           '--verbose',
           '--include-partial-messages',
         ]
-        if (args?.model) argv.push('--model', String(args.model))
+        if (effectiveModel) argv.push('--model', effectiveModel)
         if (args?.permissionMode) argv.push('--permission-mode', String(args.permissionMode))
         if (known) argv.push('--resume', known)
         run = startDispatch({ ...dispatchFields, conversationId: known, id: forcedDispatchId || undefined })
@@ -5765,7 +6564,7 @@ export function apply(ctx, config = {}) {
           conversationId: plannedSession.id || '',
           sessionKey: sessionKeyOf('claude', name, Date.now(), plannedSession.id || jobId),
           cwd: runCwd,
-          model: String(args?.model || ''),
+          model: effectiveModel,
           prompt,
           startedAt: Date.now(),
           delivery: 'pending',
@@ -5822,7 +6621,16 @@ export function apply(ctx, config = {}) {
           description:
             'A stable name for this line of work. The same name always resumes the same opencode session.',
         },
-        model: { type: 'string', description: 'Model as provider/model[#variant], e.g. "deepseek/deepseek-chat".' },
+        ticket: {
+          type: 'string',
+          description:
+            'Value returned by issue_new_session_ticket. Only needed when sessionMode is "new", or when this directory already has other sessions and you are creating a new one.',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Model as <provider>/<model>[#variant] using ~/.dsh/hands-providers.json (or "official/<provider>/<model>" for built-in providers).',
+        },
         auto: {
           type: 'boolean',
           description: 'Auto-approve permissions that are not explicitly denied. Required for it to actually write files.',
@@ -5869,6 +6677,7 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const prompt = String(args?.prompt ?? '')
       if (!prompt.trim()) throw new Error('prompt is required')
+      const providerCtx = handProviderContext('opencode', args?.model)
 
       const index = readHandSessionIndex('opencode')
       const name = args?.session ? String(args.session) : ''
@@ -5877,7 +6686,7 @@ export function apply(ctx, config = {}) {
       const ticketExpiresAt = plannedSession.ticketExpiresAt
       let known = ''
       let sessionReset = false
-      const model = args?.model ? String(args.model) : ''
+      const model = providerCtx.model
       const timeoutSec = effTimeout(args)
 
       const dispatchFields = {
@@ -5904,7 +6713,7 @@ export function apply(ctx, config = {}) {
       if (!run) run = startDispatch({ ...dispatchFields, conversationId: known, id: forcedDispatchId || undefined })
       // 开关命中就先走 ACP；拿不到结果（异常 / ok=false）runAcpTurn 已记日志并返回 null，
       // 下面的 CLI 分支就是那次回退，行为与以前完全一致。
-      const acp = useAcp('opencode')
+      const acp = !providerCtx.env && useAcp('opencode')
         ? await runAcpTurn('opencode', {
             run,
             prompt,
@@ -5936,6 +6745,7 @@ export function apply(ctx, config = {}) {
         stopReason = String(acp.stopReason || '')
       } else {
         const argv = ['run', '--format', 'json']
+        if (providerCtx.standalone) argv.push('--standalone')
         if (model) argv.push('--model', model)
         if (known) argv.push('--session', known)
         if (args?.auto) argv.push('--auto')
@@ -5943,6 +6753,7 @@ export function apply(ctx, config = {}) {
         result = await runProcess(opencodeBin, argv, {
           cwd: runCwd,
           timeoutSec,
+          env: providerCtx.env,
           onChunk: run.push,
           onSpawn: (child) => trackProc(run.id, child, run),
         })
@@ -6249,7 +7060,9 @@ export function apply(ctx, config = {}) {
       build: (prompt, opts, known) => {
         const argv = ['-p', prompt, '--output-format', 'stream-json']
         if (known) argv.push('--conversation', known)
-        if (opts.write) argv.push('--dangerously-skip-permissions')
+        // hands_run 的统一参数层用 agyMode；/rerun 等老路径没有 agyMode 时保持原来的 skip 行为。
+        if (opts.agyMode) argv.push('--mode', opts.agyMode)
+        else if (opts.write) argv.push('--dangerously-skip-permissions')
         if (opts.providerCtx?.settingsFile) argv.push('--settings', opts.providerCtx.settingsFile)
         return argv
       },
@@ -6304,6 +7117,7 @@ export function apply(ctx, config = {}) {
       bin: () => opencodeBin,
       build: (prompt, opts, known) => {
         const argv = ['run', '--format', 'json']
+        if (opts.providerCtx?.standalone) argv.push('--standalone')
         if (known) argv.push('--session', known)
         if (opts.write) argv.push('--auto')
         argv.push(prompt)
@@ -6383,15 +7197,7 @@ export function apply(ctx, config = {}) {
   // prompt 默认沿用原记录，body.prompt 给了就替换；hand/session/cwd/write/model
   // 全照抄。argv 复用 HANDS[hand].build()（各 *_run 的细节参数没落日志，重建不了）。
   function withModel(handKey, argv, model) {
-    const value = String(model || '')
-    if (!value) return argv
-    const flag = handKey === 'codex' ? '-m' : '--model'
-    if (argv.includes(flag)) return argv
-    // codex / opencode 的 prompt 固定在末尾，别把参数塞到它后面
-    if (handKey === 'codex' || handKey === 'opencode') {
-      return [...argv.slice(0, -1), flag, value, argv[argv.length - 1]]
-    }
-    return [...argv, flag, value]
+    return applyModelArg(handKey, argv, model).argv
   }
 
   function rerunInBackground(job, prompt) {
@@ -6535,7 +7341,7 @@ export function apply(ctx, config = {}) {
     description:
       'Dispatch one turn to any of the five hands by name. `to`: agy (copywriting) / codex (planning, review) / ' +
       'claude (architecture planning) / opencode (writing code) / gemini (stateless summaries, translation, classification). ' +
-      'The only switch you need besides `to` and `prompt`: `write` — false (default) means read-only reasoning, true lets it modify files. ' +
+      'Use `write` or `readOnly` to say whether it may modify files; they are mutually exclusive. ' +
       'gemini is stateless and rejects `write:true` and `session`.',
     parameters: {
       type: 'object',
@@ -6544,17 +7350,35 @@ export function apply(ctx, config = {}) {
         prompt: { type: 'string', description: 'The complete brief.' },
         cwd: { type: 'string', description: 'Working directory. Omit to inherit the current session directory.' },
         session: { type: 'string', description: 'Stable name for this line of work; unsupported by gemini.' },
-        write: { type: 'boolean', description: 'Allow file edits. Default false; gemini rejects true.' },
-        model: { type: 'string', description: 'Model override where supported (codex / claude / gemini).' },
+        ticket: {
+          type: 'string',
+          description:
+            'Value returned by issue_new_session_ticket. Only needed when sessionMode is "new", or when this directory already has other sessions and you are creating a new one.',
+        },
+        write: {
+          type: 'boolean',
+          description:
+            'Allow file edits and commands. Default false. Mutually exclusive with readOnly; gemini rejects true.',
+        },
+        readOnly: {
+          type: 'boolean',
+          description:
+            'Explicit read-only mode. Mutually exclusive with write; omitted means read-only unless write is true.',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Model override. Omit to use the per-hand default: opencode=deepseek/deepseek-flash, agy=gemini-4-hydrogen-high, claude=sonnet, codex/gemini=their CLI defaults.',
+        },
         agentMode: {
           type: 'boolean',
-          description: 'gemini only: pass --agent-mode. Default true; other hands ignore it.',
+          description: 'gemini only: pass --agent-mode. Default true; other hands ignore it (reported in ignoredOptions).',
         },
         provider: {
           type: 'string',
           description:
             'agy only: third-party provider name from ~/.dsh/hands-providers.json (e.g. "znbcode"). ' +
-            'Other hands ignore it. Omit for the default model.',
+            'Other hands ignore it and report provider in ignoredOptions. Omit for official.',
         },
         async: {
           type: 'boolean',
@@ -6596,18 +7420,58 @@ export function apply(ctx, config = {}) {
           keySource: { type: 'string' },
           stderr: { type: 'string' },
           error: { type: 'string' },
+          modelIgnored: { type: 'boolean' },
+          effective: {
+            type: 'object',
+            properties: {
+              hand: { type: 'string' },
+              model: { type: 'string' },
+              write: { type: 'boolean' },
+              readOnly: { type: 'boolean' },
+              provider: { type: 'string' },
+            },
+          },
+          ignoredOptions: { type: 'array', items: { type: 'string' } },
         },
       },
       render: (_args, value) => asText(value),
     },
     async execute(args, ctx) {
-      const to = String(args?.to || '')
-      const hand = HANDS[to]
+      const requestedTo = String(args?.to || '')
+      const hand = HANDS[requestedTo]
       if (!hand) throw new Error(`to 只能是 ${Object.keys(HANDS).join(' / ')}`)
       const prompt = String(args?.prompt ?? '')
       if (!prompt.trim()) throw new Error('prompt is required')
+
+      const normalized = normalizeHandsRunArgs({ ...args, to: requestedTo })
+      const to = normalized.hand
+      const write = normalized.write
+      let model = normalized.model
+      const provider = normalized.provider
+      const effective = { ...normalized.effective }
+      const ignoredOptions = normalized.ignoredOptions
+
       if (to === 'gemini') {
-        return executeGemini({ ...args, prompt }, ctx, { tool: 'hands_run' })
+        if (write) throw new Error(GEMINI_WRITE_UNSUPPORTED)
+        const value = await executeGemini(
+          { ...args, prompt, write: false, model },
+          ctx,
+          { tool: 'hands_run' },
+        )
+        return { ...value, effective, ignoredOptions }
+      }
+
+      // 第三方供应商：agy / claude / opencode；缺 key 等问题在这里抛清晰错误，跑活前停下
+      const providerCtx =
+        to === 'agy' || to === 'claude' || to === 'opencode'
+          ? handProviderContext(to, args?.model, {
+              explicitProvider: to === 'agy' ? provider : '',
+              defaultModel: HANDS_RUN_DEFAULT_MODELS[to] || '',
+            })
+          : null
+      if (providerCtx && providerCtx.model && !model) {
+        model = providerCtx.model
+        effective.model = model
       }
 
       const idxFile = hand.index()
@@ -6619,19 +7483,24 @@ export function apply(ctx, config = {}) {
       let known = ''
       let sessionReset = false
 
-      const opts = { write: !!args?.write, model: args?.model || '', provider: args?.provider || '' }
-      // 第三方供应商：只对 agy 生效；缺 key 等问题在这里抛清晰错误，跑活前停下
-      const providerCtx = to === 'agy' ? agyProviderContext(opts.provider) : null
+      const opts = {
+        write,
+        model,
+        provider,
+        // hand.build 的 agy 分支用这个字段；其余手不读它。
+        agyMode: to === 'agy' ? normalized.mapped.agy.mode : '',
+      }
+      const modelIgnored = !!String(opts.model).trim() && !modelFlagFor(to)
       if (providerCtx) opts.providerCtx = providerCtx
       const timeoutSec = effTimeout(args)
       const dispatchFields = {
         hand: to,
         tool: 'hands_run',
         prompt,
-        write: opts.write,
+        write,
         session: name,
         cwd: runCwd,
-        model: opts.model,
+        model,
       }
       let run = null
       let forcedDispatchId = ''
@@ -6646,8 +7515,8 @@ export function apply(ctx, config = {}) {
       known = resume.id || ''
       sessionReset = resume.reset
       if (!run) run = startDispatch({ ...dispatchFields, conversationId: known, id: forcedDispatchId || undefined })
-      // config.acpHands 点名的手下先走 ACP；没命中 / 失败回退 CLI，argv 仍按老配方 build。
-      const acp = useAcp(to)
+      // config.acpHands 点名的手下先走 ACP；使用第三方 provider 时需注入进程 env，直接走 CLI。
+      const acp = !providerCtx?.env && useAcp(to)
         ? await runAcpTurn(to, {
             run,
             prompt,
@@ -6680,7 +7549,21 @@ export function apply(ctx, config = {}) {
         cost = usage.cost
         stopReason = String(acp.stopReason || '')
       } else {
-        const argv = hand.build(prompt, opts, known)
+        const modelPlan = applyModelArg(to, hand.build(prompt, opts, known), opts.model)
+        const argv = modelPlan.argv
+        if (modelIgnored) {
+          appendRecord(
+            clean({
+              v: 2,
+              phase: 'model-ignored',
+              at: new Date().toISOString(),
+              hand: to,
+              tool: 'hands_run',
+              model: String(opts.model),
+              prompt: prompt.slice(0, 200),
+            }),
+          )
+        }
         result = await runProcess(hand.bin(), argv, {
           cwd: runCwd,
           timeoutSec,
@@ -6744,6 +7627,9 @@ export function apply(ctx, config = {}) {
         ms: acp ? acp.ms : result.ms,
         tokens,
         cost,
+        ...(modelIgnored ? { modelIgnored: true } : {}),
+        effective,
+        ignoredOptions,
       })
       }
 
@@ -6766,6 +7652,7 @@ export function apply(ctx, config = {}) {
           sessionKey: sessionKeyOf(to, name, Date.now(), plannedSession.id || jobId),
           cwd: runCwd,
           model: opts.model,
+          effective,
           prompt,
           startedAt: Date.now(),
           delivery: 'pending',
@@ -6806,6 +7693,9 @@ export function apply(ctx, config = {}) {
           queueLimit: placement.queueLimit,
           note: asyncDispatchNote(placement.status, placement.queuePosition),
           queue: { ...asyncQueueStats(), session: sessionQueue.stats() },
+          ...(modelIgnored ? { modelIgnored: true } : {}),
+          effective,
+          ignoredOptions,
         })
       }
 

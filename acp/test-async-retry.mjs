@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import {
   ASYNC_DELIVERY_RETRY_DELAYS_MS,
+  applyAsyncDeliveryOutcome,
   asyncDeliveryRetryDelay,
   nextAsyncDelivery,
   planAsyncRecovery,
@@ -92,6 +93,19 @@ import {
   assert.deepEqual(plan.orphan, ['j-running'])
   assert.deepEqual(plan.deliver.sort(), ['j-failed', 'j-retrying', 'j-unsent'], 'sent 不补投，其余都补')
   console.log('5) 重启补投范围 ok')
+}
+
+// ── 6) no-agent：不可重试终态，保留累计 attempts，不抛 ReferenceError ───────
+{
+  const record = { delivery: 'retrying', deliveryAttempts: 2 }
+  const next = applyAsyncDeliveryOutcome(record, { delivery: 'no-agent' }, false)
+  assert.equal(next.delivery, 'no-agent')
+  assert.equal(next.attempts, 2, '保留已有 attempts')
+  assert.equal(next.retryAt, 0)
+  assert.equal(next.exhausted, false)
+  assert.equal(record.delivery, 'no-agent', '写回 record.delivery')
+  assert.equal(record.deliveryAttempts, 2, '写回 record.deliveryAttempts')
+  console.log('6) no-agent 终态写回 ok')
 }
 
 console.log('ok')

@@ -169,7 +169,7 @@ export function createLiveView(hand) {
   const MAX_BLOCKS = 120
   const blocks = []
   const trimBlockText = (value) => String(value || '').slice(-MAX_BLOCK_TEXT)
-  const pushBlock = (block) => {
+  const appendBlock = (block) => {
     blocks.push(block)
     if (blocks.length > MAX_BLOCKS) blocks.splice(0, blocks.length - MAX_BLOCKS)
   }
@@ -186,7 +186,7 @@ export function createLiveView(hand) {
       last.text = trimBlockText((last.text || '') + chunk)
       return
     }
-    pushBlock({ kind: 'text', text: trimBlockText(chunk), ...(id ? { id } : {}) })
+    appendBlock({ kind: 'text', text: trimBlockText(chunk), ...(id ? { id } : {}) })
   }
   const pushReasoningBlock = (value) => {
     const chunk = asText(value)
@@ -196,7 +196,7 @@ export function createLiveView(hand) {
       last.text = trimBlockText((last.text || '') + chunk)
       return
     }
-    pushBlock({ kind: 'reasoning', text: trimBlockText(chunk) })
+    appendBlock({ kind: 'reasoning', text: trimBlockText(chunk) })
   }
   // 工具块带输出：修改文件类工具的内容放 output，前端默认折叠。
   // 同一个工具（同 id）running→completed 会更新原块，不会冒出两个。
@@ -204,7 +204,7 @@ export function createLiveView(hand) {
     if (!id) return null
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const block = blocks[i]
-      if (block.kind === 'tool' && block.toolId === id) return block
+      if (block.kind === 'tool' && block.id === id) return block
     }
     return null
   }
@@ -222,12 +222,12 @@ export function createLiveView(hand) {
       if (inputText) existing.input = inputText
       return
     }
-    pushBlock({
+    appendBlock({
       kind: 'tool',
       name: tool,
       detail: detailText,
       status: String(status || ''),
-      ...(id ? { toolId: String(id) } : {}),
+      ...(id ? { id: String(id) } : {}),
       ...(inputText ? { input: inputText } : {}),
       ...(outputText ? { output: outputText } : {}),
     })
@@ -601,6 +601,470 @@ export function createLiveView(hand) {
       return blocks.map((block) => ({ ...block }))
     },
   }
+}
+
+// ── 纯函数：把一段原始输出切成对话块 ──────────────────────────────────────
+// splitBlocks(hand, chunk) → Block[]；纯函数、不碰 IO、绝不丢内容。
+// Block 形状与 createLiveView 的 blocks() 一致：
+//   { kind:'reasoning', text }
+//   { kind:'text', text }
+//   { kind:'tool', name, detail, status, id?, input?, output? }
+// tool 的 status 归一成 'running' | 'ok' | 'error'。
+// 解析失败（不是 JSON / JSON 坏了 / 不是对象）→ 原样落成一个 text 块；
+// 认不出的单行不丢；整段什么都没切出来时也给一个原文 text 块。
+// 总量限 BLOCK_MAX_COUNT 块；每块文本 BLOCK_TEXT_MAX（4KB），超出截尾。
+// 名字里带 reasoning/thinking 的事件 → reasoning；带 tool 的事件 → tool。
+const BLOCK_MAX_COUNT = 200
+const BLOCK_TEXT_MAX = 4096
+const BLOCK_PARAM_MAX = 200
+const BLOCK_NAME_MAX = 80
+const BLOCK_OUTPUT_MAX = 2000
+const REASONING_TYPE_RE = /reasoning|thinking/i
+const TOOL_TYPE_RE = /tool/i
+
+// 截尾：保留开头，砍掉末尾
+function clipTailText(value, max) {
+  const text = String(value ?? '')
+  return text.length > max ? text.slice(0, max) : text
+}
+
+function isStringArrayText(value) {
+  // content 数组形态：[{type:'text',text}...] → 拼成纯文本；图片等非文本直接忽略
+  if (!Array.isArray(value)) return ''
+  const out = []
+  for (const item of value) {
+    if (typeof item === 'string') out.push(item)
+    else if (item && typeof item === 'object' && typeof item.text === 'string') out.push(item.text)
+  }
+  return out.join('\n')
+}
+
+function eventTypeList(ev) {
+  const list = []
+  const push = (value) => {
+    if (typeof value === 'string' && value) list.push(value.toLowerCase())
+  }
+  push(ev?.type)
+  push(ev?.kind)
+  push(ev?.event)
+  if (ev?.event && typeof ev.event === 'object') {
+    push(ev.event.type)
+    push(ev.event.delta?.type)
+    push(ev.event.content_block?.type)
+  }
+  push(ev?.delta?.type)
+  push(ev?.part?.type)
+  push(ev?.item?.type)
+  push(ev?.content?.type)
+  push(ev?.sessionUpdate)
+  return list
+}
+
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+// 关键参数摘要：对象优先抽常见参数键的原始值，一个都没命中就整体 JSON；截断 200 字
+const TOOL_PARAM_KEYS = [
+  'command', 'cmd', 'file_path', 'filePath', 'path', 'file', 'query', 'pattern', 'url',
+  'dir', 'cwd', 'description', 'prompt', 'old_string', 'new_string', 'name', 'key', 'content',
+]
+function paramsSummary(input) {
+  if (input === undefined || input === null || input === '') return ''
+  if (typeof input === 'string') return clipTailText(input.trim(), BLOCK_PARAM_MAX)
+  if (typeof input !== 'object') return clipTailText(String(input), BLOCK_PARAM_MAX)
+  for (const key of TOOL_PARAM_KEYS) {
+    const value = input[key]
+    if (value === undefined || value === null || value === '') continue
+    const text = typeof value === 'string' ? value : safeStringify(value)
+    return clipTailText(text.trim(), BLOCK_PARAM_MAX)
+  }
+  return clipTailText(safeStringify(input), BLOCK_PARAM_MAX)
+}
+
+// 各家状态字五花八门，统一成 running / ok / error
+export function normalizeToolStatus(raw) {
+  if (raw === true) return 'ok'
+  if (raw === false) return 'error'
+  if (typeof raw === 'number') return raw === 0 ? 'ok' : 'error'
+  const s = String(raw ?? '').toLowerCase().trim()
+  if (!s) return 'running'
+  if (['ok', 'completed', 'complete', 'done', 'success', 'succeeded', 'successful', 'applied', 'finished', 'resolved', 'exit 0', 'true', 'sent'].includes(s)) return 'ok'
+  if (['error', 'failed', 'fail', 'failure', 'errored', 'cancelled', 'canceled', 'rejected', 'denied', 'timeout', 'timed_out', 'aborted', 'killed', 'false', 'unknown_error'].includes(s)) return 'error'
+  if (/^exit\s+\d+$/.test(s)) return /^exit\s+0+$/.test(s) ? 'ok' : 'error'
+  if (/(error|fail)/.test(s)) return 'error'
+  if (/(running|pending|in_progress|in-progress|started|start|active|working)/.test(s)) return 'running'
+  if (['ok', 'completed', 'done', 'success', 'successful'].some((word) => s.includes(word))) return 'ok'
+  return 'running'
+}
+
+function toolNameOf(ev, part, fallback = 'tool') {
+  const candidates = [
+    part?.name, part?.tool, part?.toolName, part?.tool_name, part?.function?.name,
+    ev?.name, ev?.tool, ev?.toolName, ev?.tool_name, ev?.title,
+    ev?.item?.name, ev?.item?.tool, ev?.item?.toolName, ev?.item?.tool_name,
+    ev?.event?.name, ev?.event?.content_block?.name, ev?.event?.toolName,
+    part?.type, ev?.item?.type, fallback,
+  ]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return clipTailText(value.trim(), BLOCK_NAME_MAX)
+  }
+  return fallback
+}
+
+function toolInputOf(ev, part) {
+  const state = part?.state || ev?.state || {}
+  return (
+    part?.input ?? part?.arguments ?? part?.args ?? part?.params ?? part?.parameters ??
+    state.input ?? state.args ?? state.arguments ?? state.params ?? state.parameters ??
+    ev?.input ?? ev?.arguments ?? ev?.args ?? ev?.params ?? ev?.parameters ??
+    ev?.rawInput ?? ev?.raw_input ?? ev?.tool_input ??
+    ev?.event?.content_block?.input ??
+    ev?.item?.arguments ?? ev?.item?.args ?? ev?.item?.params ?? ev?.item?.input ??
+    ev?.function?.arguments ?? undefined
+  )
+}
+
+function makeToolBlock(ev, part, status, id, output, fallbackName = 'tool') {
+  const rawInput = toolInputOf(ev, part)
+  const inputText = rawInput === undefined || rawInput === null || rawInput === ''
+    ? ''
+    : (typeof rawInput === 'string' ? rawInput : safeStringify(rawInput))
+  const outText = output === undefined || output === null || output === ''
+    ? ''
+    : (typeof output === 'string' ? output : safeStringify(output))
+  const block = {
+    kind: 'tool',
+    name: toolNameOf(ev, part, fallbackName),
+    detail: paramsSummary(rawInput),
+    status: normalizeToolStatus(status),
+    ...(id ? { id: String(id) } : {}),
+    ...(inputText ? { input: clipTailText(inputText, BLOCK_TEXT_MAX) } : {}),
+    ...(outText ? { output: outText.slice(-BLOCK_OUTPUT_MAX) } : {}),
+  }
+  return block
+}
+
+// 文本块 / 思维链块的文本截 4KB 尾
+function makeTextBlock(kind, text) {
+  return { kind, text: clipTailText(text, BLOCK_TEXT_MAX) }
+}
+
+// 纯累积器：往块列表里追加一块；连续同类文本合并；同 id 工具合并；总量限 200 截尾
+export function pushBlock(list, block) {
+  const out = Array.isArray(list) ? list : []
+  if (!block || typeof block !== 'object') return out
+  const kind = block.kind === 'reasoning' ? 'reasoning' : block.kind === 'tool' ? 'tool' : 'text'
+  if (kind === 'text' || kind === 'reasoning') {
+    const text = String(block.text ?? '')
+    if (!text) return out
+    const last = out[out.length - 1]
+    if (last && last.kind === kind) {
+      last.text = clipTailText((last.text || '') + text, BLOCK_TEXT_MAX)
+    } else {
+      out.push(makeTextBlock(kind, text))
+    }
+  } else {
+    const id = block.id === undefined || block.id === null ? '' : String(block.id)
+    let existing = null
+    if (id) {
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        if (out[i].kind === 'tool' && out[i].id === id) { existing = out[i]; break }
+      }
+    }
+    if (existing) {
+      if (block.name && block.name !== 'tool') existing.name = clipTailText(String(block.name), BLOCK_NAME_MAX)
+      if (block.detail !== undefined && block.detail !== null && block.detail !== '') existing.detail = clipTailText(String(block.detail), BLOCK_PARAM_MAX)
+      if (block.status !== undefined && block.status !== null && block.status !== '') existing.status = normalizeToolStatus(block.status)
+      if (block.output !== undefined && block.output !== null && block.output !== '') existing.output = String(block.output).slice(-BLOCK_OUTPUT_MAX)
+      if (block.input !== undefined && block.input !== null && block.input !== '') existing.input = clipTailText(String(block.input), BLOCK_TEXT_MAX)
+    } else {
+      out.push({
+        kind: 'tool',
+        name: clipTailText(String(block.name || 'tool'), BLOCK_NAME_MAX) || 'tool',
+        detail: clipTailText(String(block.detail ?? ''), BLOCK_PARAM_MAX),
+        status: normalizeToolStatus(block.status ?? 'running'),
+        ...(id ? { id } : {}),
+        ...(block.input ? { input: clipTailText(String(block.input), BLOCK_TEXT_MAX) } : {}),
+        ...(block.output ? { output: String(block.output).slice(-BLOCK_OUTPUT_MAX) } : {}),
+      })
+    }
+  }
+  if (out.length > BLOCK_MAX_COUNT) out.splice(BLOCK_MAX_COUNT)
+  return out
+}
+
+function pushReasoning(out, text) {
+  const value = asText(text)
+  if (!value) return
+  pushBlock(out, makeTextBlock('reasoning', value))
+}
+
+function pushPlainText(out, text) {
+  const value = asText(text)
+  if (!value) return
+  pushBlock(out, makeTextBlock('text', value))
+}
+
+// Claude Code stream-json：stream_event / assistant / user(tool_result) / result
+function classifyClaudeBlocks(ev, out) {
+  // type 里含 thinking/reasoning 的文本事件 → 思维链
+  if (REASONING_TYPE_RE.test(String(ev.type || ''))) {
+    pushReasoning(out, asText(ev.thinking) || asText(ev.text) || asText(ev.reasoning) || asText(ev.delta?.thinking) || '')
+    return out
+  }
+  if (ev.type === 'stream_event' && ev.event && typeof ev.event === 'object') {
+    const event = ev.event
+    if (event.type === 'content_block_start') {
+      const content = event.content_block || {}
+      if (content.type === 'tool_use') {
+        pushBlock(out, makeToolBlock(ev, content, 'running', content.id ?? event.index ?? '', '', 'tool'))
+      }
+      // thinking 起点没有正文，等 thinking_delta；text 起点同理
+      return out
+    }
+    if (event.type === 'content_block_delta') {
+      if (event.delta?.type === 'thinking_delta') pushReasoning(out, event.delta.thinking)
+      else if (event.delta?.type === 'text_delta') pushPlainText(out, event.delta.text)
+      // input_json_delta 等工具参数增量不产块
+      return out
+    }
+    return out
+  }
+  if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+    for (const part of ev.message.content) {
+      if (!part || typeof part !== 'object') continue
+      if (part.type === 'text' && typeof part.text === 'string') pushPlainText(out, part.text)
+      else if (part.type === 'thinking') pushReasoning(out, part.thinking || part.text)
+      else if (part.type === 'tool_use') {
+        pushBlock(out, makeToolBlock(ev, part, 'running', part.id ?? '', '', 'tool'))
+      }
+    }
+    return out
+  }
+  if (ev.type === 'user' && ev.message) {
+    const content = Array.isArray(ev.message.content) ? ev.message.content : []
+    for (const part of content) {
+      if (!part || typeof part !== 'object' || part.type !== 'tool_result') continue
+      const output =
+        (typeof part.content === 'string' ? part.content : isStringArrayText(part.content)) || ''
+      pushBlock(out, makeToolBlock(
+        ev, null, part.is_error ? 'error' : 'ok', part.tool_use_id ?? part.id ?? '', output, 'tool',
+      ))
+    }
+    return out
+  }
+  if (ev.type === 'result') {
+    if (typeof ev.result === 'string' && ev.result) pushPlainText(out, ev.result)
+    return out
+  }
+  return out
+}
+
+// Codex CLI：item.started / item.completed（含 reasoning / agent_message / command_execution / file_change / *tool*）
+function classifyCodexBlocks(ev, out) {
+  if (ev.type !== 'item.started' && ev.type !== 'item.completed' && !String(ev.type || '').startsWith('item.')) return out
+  const item = ev.item
+  if (!item || typeof item !== 'object') return out
+  const type = String(item.type || '')
+  const started = ev.type === 'item.started'
+  const completed = ev.type === 'item.completed'
+
+  if (REASONING_TYPE_RE.test(type)) {
+    if (completed && typeof item.text === 'string') pushReasoning(out, item.text)
+    return out
+  }
+  if (type === 'agent_message') {
+    if (completed && typeof item.text === 'string') pushPlainText(out, item.text)
+    return out
+  }
+  if (type === 'command_execution') {
+    const output = asText(item.aggregated_output) || asText(item.output)
+    const status = started
+      ? 'running'
+      : (item.exit_code === undefined ? 'running' : (Number(item.exit_code) === 0 ? 'ok' : 'error'))
+    pushBlock(out, {
+      kind: 'tool',
+      name: 'command',
+      detail: clipTailText(String(item.command || '').trim(), BLOCK_PARAM_MAX),
+      status: normalizeToolStatus(status),
+      ...(item.id ? { id: String(item.id) } : {}),
+      ...(output ? { output: output.slice(-BLOCK_OUTPUT_MAX) } : {}),
+    })
+    return out
+  }
+  if (type === 'file_change') {
+    if (completed) {
+      const changes = Array.isArray(item.changes) ? item.changes : []
+      const names = changes.map((change) => change?.path || change?.file || 'file').join(', ')
+      pushBlock(out, { kind: 'tool', name: 'file_change', detail: clipTailText(names, BLOCK_PARAM_MAX), status: 'ok', ...(item.id ? { id: String(item.id) } : {}) })
+    }
+    return out
+  }
+  if (TOOL_TYPE_RE.test(type)) {
+    // item.completed(type=tool...) / mcp_tool_call 等
+    const output = asText(item.output) || asText(item.aggregated_output) || asText(item.result) || ''
+    const status = item.is_error || item.error
+      ? 'error'
+      : (item.status ?? (item.exit_code !== undefined ? (Number(item.exit_code) === 0 ? 'ok' : 'error') : (started ? 'running' : 'ok')))
+    pushBlock(out, makeToolBlock(ev, item, status, item.id ?? item.toolCallId ?? '', output, type || 'tool'))
+    return out
+  }
+  return out
+}
+
+// 一个已解析事件对象 → 块列表（不含跨事件去重；去重交给 pushBlock / 调用方）
+function classifyBlockEvent(hand, ev) {
+  const out = []
+  if (!ev || typeof ev !== 'object') return out
+  if (ev.replay === true) return out
+
+  // ── ACP（session/update）形状，和 CLI JSONL 共用同一套输出 ─────────────
+  const su = ev.sessionUpdate
+  if (su === 'agent_message_chunk') {
+    pushPlainText(out, typeof ev.content?.text === 'string' ? ev.content.text : '')
+    return out
+  }
+  if (su === 'agent_thought_chunk') {
+    pushReasoning(out, typeof ev.content?.text === 'string' ? ev.content.text : '')
+    return out
+  }
+  if (su === 'tool_call') {
+    pushBlock(out, makeToolBlock(ev, null, ev.status || 'running', ev.toolCallId ?? ev.id ?? '', '', 'tool'))
+    return out
+  }
+  if (su === 'tool_call_update') {
+    const id = String(ev.toolCallId ?? ev.id ?? '')
+    pushBlock(out, makeToolBlock(ev, null, ev.status || 'running', id, '', 'tool'))
+    return out
+  }
+
+  // ── 各家专用分类（避免一条事件被通用规则和专用规则重复产块）────────────
+  if (hand === 'claude') return classifyClaudeBlocks(ev, out)
+  if (hand === 'codex') return classifyCodexBlocks(ev, out)
+
+  const types = eventTypeList(ev)
+
+  // ── 思维链：reasoning / thinking 事件，或 type 里含 reasoning/thinking 的文本 ──
+  if (types.some((type) => REASONING_TYPE_RE.test(type))) {
+    // 起点没有正文，无需产出；delta / 完整 part 才带文本
+    const text =
+      asText(ev.text) || asText(ev.thinking) || asText(ev.reasoning) ||
+      asText(ev.part?.text) || asText(ev.part?.thinking) ||
+      asText(ev.item?.text) || asText(ev.item?.thinking) || asText(ev.item?.reasoning) ||
+      asText(ev.delta?.thinking) || asText(ev.delta?.text) ||
+      asText(ev.event?.delta?.thinking) || asText(ev.event?.delta?.text) ||
+      asText(ev.event?.content_block?.thinking) ||
+      asText(ev.content?.text) ||
+      isStringArrayText(ev.content) || ''
+    pushReasoning(out, text)
+    if (!types.some((type) => TOOL_TYPE_RE.test(type))) return out
+  }
+
+  // ── 工具调用：tool_use / tool_call / tool_result / item.completed(type=tool...) ──
+  if (types.some((type) => TOOL_TYPE_RE.test(type))) {
+    const part = ev.part || null
+    const item = ev.item || null
+    // tool_result：回填状态 + 输出，名字取不到就 'tool'
+    const isResult =
+      types.includes('tool_result') || types.includes('tool_call_update') ||
+      ev.is_error !== undefined || ev.tool_use_id !== undefined ||
+      item?.type === 'tool_result' || part?.type === 'tool_result'
+    if (isResult && !types.includes('tool_use') && !types.includes('tool_call')) {
+      const output =
+        isStringArrayText(ev.content) || asText(ev.content) || asText(ev.output) || asText(ev.result) ||
+        asText(ev.output_text) || isStringArrayText(item?.content) || asText(item?.output) || asText(part?.output) || ''
+      const status = ev.is_error || item?.is_error || ev.error || item?.error ? 'error' : 'ok'
+      pushBlock(out, makeToolBlock(ev, part, status, ev.tool_use_id ?? ev.toolCallId ?? item?.id ?? part?.id ?? ev.id ?? '', output, 'tool'))
+      return out
+    }
+    const part2 = part || item || null
+    const state = part2?.state || ev.state || {}
+    const status =
+      state.status ?? part2?.status ?? ev.status ?? item?.status ??
+      (state.error || part2?.error || ev.error ? 'error' : undefined) ??
+      (item?.exit_code !== undefined ? (Number(item.exit_code) === 0 ? 'ok' : 'error') : undefined) ??
+      (ev.exit_code !== undefined ? (Number(ev.exit_code) === 0 ? 'ok' : 'error') : undefined) ??
+      'running'
+    const output = asText(state.output) || asText(part2?.output) || asText(item?.aggregated_output) || asText(item?.output) || asText(ev.output) || ''
+    const id = part2?.id ?? part?.id ?? item?.id ?? state.id ?? ev.id ?? ev.toolCallId ?? ''
+    pushBlock(out, makeToolBlock(ev, part2, status, id, output, types.includes('command_execution') || item?.type === 'command_execution' ? 'command' : 'tool'))
+    return out
+  }
+
+  // ── 各家正文 ────────────────────────────────────────────────────────────
+  if (hand === 'opencode' || !hand) {
+    if (ev.type === 'text' && ev.part && typeof ev.part.text === 'string') {
+      pushPlainText(out, ev.part.text)
+      return out
+    }
+    if (ev.type === 'text' && typeof ev.text === 'string') {
+      pushPlainText(out, ev.text)
+      return out
+    }
+  }
+  // agy：step_update 里的正文增量；工具已按 tool_name 处理
+  if (hand === 'agy' && ev.step_update) {
+    const step = ev.step_update
+    const delta = asText(step.text_delta) || (step.state === 'DONE' ? asText(step.text) : '')
+    pushPlainText(out, delta)
+    return out
+  }
+
+  // ── 兜底：未知结构的纯文本内容不丢 ──────────────────────────────────────
+  if (typeof ev.text === 'string' && ev.text) pushPlainText(out, ev.text)
+  return out
+}
+
+/**
+ * 把一段原始输出（单行 JSONL / 多行 JSONL / 纯文本 / 已解析事件对象）切成对话块。
+ * 纯函数；解析失败一律回落成 text 一块，绝不丢内容。
+ */
+export function splitBlocks(hand, chunk) {
+  const out = []
+  if (chunk === null || chunk === undefined) return out
+
+  // 已经是事件对象：直接分类
+  if (typeof chunk === 'object' && !Array.isArray(chunk)) {
+    for (const block of classifyBlockEvent(hand, chunk)) pushBlock(out, block)
+    if (!out.length) pushPlainText(out, safeStringify(chunk))
+    return out.slice(0, BLOCK_MAX_COUNT)
+  }
+
+  const raw = String(chunk)
+  const stripAnsiLine = stripAnsi(raw)
+  const lines = stripAnsiLine.split(/\r?\n/)
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    // 非 JSON 行：原样保留成 text
+    if (!trimmed.startsWith('{')) {
+      pushPlainText(out, rawLine)
+      continue
+    }
+    let ev = null
+    try {
+      ev = JSON.parse(trimmed)
+    } catch {
+      // 半行 / 坏 JSON：原样落成 text，不丢
+      pushPlainText(out, trimmed)
+      continue
+    }
+    if (!ev || typeof ev !== 'object') {
+      pushPlainText(out, trimmed)
+      continue
+    }
+    for (const block of classifyBlockEvent(hand, ev)) pushBlock(out, block)
+  }
+
+  // 整段什么都没切出来且非空 → 原文 text 块
+  if (!out.length && raw.trim()) pushPlainText(out, raw.trim())
+  return out.slice(0, BLOCK_MAX_COUNT)
 }
 
 export function collectAgy(raw) {
