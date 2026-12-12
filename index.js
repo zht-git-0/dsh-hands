@@ -981,7 +981,7 @@ export function applyModelArg(hand, argv, model) {
 
 // hands_run 的统一参数层：只在这里吃掉五家的差异，不改各 *_run 的原始参数。
 export const HANDS_RUN_DEFAULT_MODELS = Object.freeze({
-  opencode: 'deepseek/deepseek-flash',
+  opencode: 'opencode-go/deepseek-v4.1-flash',
   agy: 'gemini-4-hydrogen-high',
   claude: 'sonnet',
   codex: '',
@@ -3262,10 +3262,13 @@ export function apply(ctx, config = {}) {
   const defaultTimeout = Number(config.timeoutSec) || 900
   // 会话守卫（sameCwd / assertFreshName / resolveSession / sameDirSessionsText 等）
   // 全部 hoist 到模块顶层（下面定义）：测试可以直接 import 这些纯逻辑，不用进 apply。
+  // 派活默认异步：不传 async = 立刻返回 jobId，跑完自动回传；显式 async:false 才阻塞。
+  // 这是唯一判定入口，五个 *_run 和超时计算都走它，别在各处再写 args.async === true。
+  const isAsyncDispatch = (args) => args?.async !== false
   // 异步任务默认不限时：只有显式传 timeoutSec > 0 才限时。
   // 之前 only agy_run 走了这个逻辑，codex/claude/opencode 的异步照样被 900 秒砍掉。
-  const effTimeout = (args) =>
-    args?.async === true
+  const effTimeout = (args, asyncMode = isAsyncDispatch(args)) =>
+    asyncMode
       ? (args?.timeoutSec == null ? 0 : Math.max(0, Number(args.timeoutSec) || 0))
       : Number(args?.timeoutSec) || defaultTimeout
   // 默认跳过权限确认（发布版行为）；要收紧就在配置里写 skipPermissions: false
@@ -5590,7 +5593,7 @@ export function apply(ctx, config = {}) {
         async: {
           type: 'boolean',
           description:
-            'true = 派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+            '默认 true：派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话。显式传 false 才阻塞到它跑完。',
         },
         timeoutSec: {
           type: 'number',
@@ -5661,7 +5664,7 @@ export function apply(ctx, config = {}) {
       // 异步任务默认不限时：跑长活被 15 分钟砍掉过一次（fatal-lock），
       // 要限时就在调用时显式传 timeoutSec。
       const timeoutSec =
-        args?.async === true ? Number(args?.timeoutSec) || 0 : Number(args?.timeoutSec) || defaultTimeout
+        isAsyncDispatch(args) ? Number(args?.timeoutSec) || 0 : Number(args?.timeoutSec) || defaultTimeout
       const run = startDispatch({
         id: runId || undefined,
         hand: 'agy',
@@ -5754,8 +5757,8 @@ export function apply(ctx, config = {}) {
       return out
       }
 
-      // 异步：立刻返回 jobId，跑完把结果投回调用方会话
-      if (args?.async === true) {
+      // 默认异步：立刻返回 jobId，跑完把结果投回调用方会话（async:false 才走下面的同步 perform）
+      if (isAsyncDispatch(args)) {
         // perform 还没跑，先预分配 id，日志里的 run id 和 jobId 保持一致
         const jobId = crypto.randomUUID()
         const job = {
@@ -6071,9 +6074,9 @@ export function apply(ctx, config = {}) {
         async: {
           type: 'boolean',
           description:
-            'true = 派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+            '默认 true：派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话。显式传 false 才阻塞到它跑完。',
         },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds. Sync runs (async:false) default to 900; async runs default to unlimited.' },
         sessionMode: {
           type: 'string',
           enum: ['auto', 'resume', 'new'],
@@ -6217,8 +6220,8 @@ export function apply(ctx, config = {}) {
       })
       }
 
-      // 异步：立刻返回 jobId，跑完把结果投回调用方会话
-      if (args?.async === true) {
+      // 默认异步：立刻返回 jobId，跑完把结果投回调用方会话（async:false 才走下面的同步 perform）
+      if (isAsyncDispatch(args)) {
         // perform 还没跑，先预分配 id，日志里的 run id 和 jobId 保持一致
         const jobId = crypto.randomUUID()
         const job = {
@@ -6298,81 +6301,6 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  // ── hands_wait：等一个异步任务结束（可选超时）────────────────────────────
-  // 异步派活适合「派完就干别的」；但有时就是要等这一个结果再往下走。
-  // 这里轮询落盘状态（跟 settleAsyncJob 同一份 asyncState），不阻塞事件循环。
-  ctx.tools.register({
-    name: 'hands_wait',
-    description:
-      'Wait for an async hand job (dispatched with async:true) to finish, then return its final status and short report. ' +
-      'Use it only when you truly need this one result before continuing; otherwise keep working and the report ' +
-      'will be delivered back to the session automatically.',
-    parameters: {
-      type: 'object',
-      properties: {
-        jobId: { type: 'string', description: 'The jobId returned by an async:true dispatch.' },
-        timeoutMs: {
-          type: 'number',
-          description: 'Max wait in milliseconds (default 600000, max 1800000). On timeout returns finished:false.',
-        },
-      },
-      required: ['jobId'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: {
-        type: 'object',
-        properties: {
-          jobId: { type: 'string' },
-          hand: { type: 'string' },
-          status: { type: 'string' },
-          finished: { type: 'boolean' },
-          timedOut: { type: 'boolean' },
-          waitedMs: { type: 'number' },
-          // DSH 的 JsonSchema 校验不接受 type 数组，这里只用单类型；
-          // 缺失值在 execute 里归一成 0 / 空串。
-          ms: { type: 'number' },
-          delivery: { type: 'string' },
-          deliveryError: { type: 'string' },
-          excerpt: { type: 'string' },
-          queuePosition: { type: 'number' },
-          queueLimit: { type: 'number' },
-          queue: { type: 'object' },
-        },
-        required: ['jobId', 'status', 'finished', 'timedOut', 'waitedMs'],
-      },
-      render: (_args, value) => asText(value),
-    },
-    async execute(args) {
-      const id = String(args?.jobId ?? '').trim()
-      if (!id) throw new Error('jobId is required')
-      const timeoutMs = Math.max(1000, Math.min(1_800_000, Number(args?.timeoutMs) || 600_000))
-      const started = Date.now()
-      let record = asyncState.jobs?.[id]
-      if (!record) throw new Error(`没有这个 job：${id}`)
-      while (!record.endedAt && Date.now() - started < timeoutMs) {
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        record = asyncState.jobs?.[id] || record
-      }
-      const finished = !!record.endedAt
-      return clean({
-        jobId: id,
-        hand: String(record.hand || ''),
-        status: finished ? String(record.status || 'UNKNOWN') : String(record.status || 'RUNNING').toUpperCase() === 'QUEUED' ? 'QUEUED' : 'RUNNING',
-        finished,
-        timedOut: !finished,
-        waitedMs: Date.now() - started,
-        ms: Number(record.ms) || 0,
-        queuePosition: Number(record.queuePosition) || 0,
-        queueLimit: Number(record.queueLimit) || 0,
-        delivery: String(record.delivery || ''),
-        deliveryError: String(record.deliveryError || ''),
-        excerpt: String(record.report || '').slice(0, 4000),
-        queue: asyncQueueStats(),
-      })
-    },
-  })
-
   // ── claude（Claude Code CLI）：架构规划这个手下 ───────────────────────────
 
   const CLAUDE_INDEX = path.join(os.homedir(), '.dsh', 'claude-sessions.json')
@@ -6413,9 +6341,9 @@ export function apply(ctx, config = {}) {
         async: {
           type: 'boolean',
           description:
-            'true = 派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+            '默认 true：派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话。显式传 false 才阻塞到它跑完。',
         },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds. Sync runs (async:false) default to 900; async runs default to unlimited.' },
         sessionMode: {
           type: 'string',
           enum: ['auto', 'resume', 'new'],
@@ -6550,8 +6478,8 @@ export function apply(ctx, config = {}) {
         return settle(await spawn(argv))
       }
 
-      // 异步：立刻返回 jobId，跑完把结果投回调用方会话
-      if (args?.async === true) {
+      // 默认异步：立刻返回 jobId，跑完把结果投回调用方会话（async:false 才走下面的同步 perform）
+      if (isAsyncDispatch(args)) {
         const jobId = crypto.randomUUID()
         forcedDispatchId = jobId
         const job = {
@@ -6638,9 +6566,9 @@ export function apply(ctx, config = {}) {
         async: {
           type: 'boolean',
           description:
-            'true = 派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+            '默认 true：派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话。显式传 false 才阻塞到它跑完。',
         },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds. Sync runs (async:false) default to 900; async runs default to unlimited.' },
         sessionMode: {
           type: 'string',
           enum: ['auto', 'resume', 'new'],
@@ -6813,8 +6741,8 @@ export function apply(ctx, config = {}) {
       })
       }
 
-      // 异步：立刻返回 jobId，跑完把结果投回调用方会话
-      if (args?.async === true) {
+      // 默认异步：立刻返回 jobId，跑完把结果投回调用方会话（async:false 才走下面的同步 perform）
+      if (isAsyncDispatch(args)) {
         const jobId = crypto.randomUUID()
         forcedDispatchId = jobId
         const job = {
@@ -6870,7 +6798,9 @@ export function apply(ctx, config = {}) {
     const model = String(args.model || '')
     const agentMode = args.agentMode !== false
     const runCwd = resolveRunCwd(args, exec)
-    const timeoutSec = effTimeout(args)
+    // gemini 是无状态单次调用，保持「不传 async = 同步」：这类摘要活几十秒就完，
+    // 异步反而多一轮回传。只有显式 async:true 才进异步队列。
+    const timeoutSec = effTimeout(args, args?.async === true)
     let run = null
     let forcedDispatchId = ''
 
@@ -7000,7 +6930,7 @@ export function apply(ctx, config = {}) {
       properties: {
         prompt: { type: 'string', description: 'The complete prompt. Gemini has no session memory, so include all needed context.' },
         model: { type: 'string', description: 'Model id override, e.g. "gemini-4-hydrogen". Omit for the CLI default.' },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds. Sync runs (async:false) default to 900; async runs default to unlimited.' },
         async: {
           type: 'boolean',
           description:
@@ -7368,7 +7298,7 @@ export function apply(ctx, config = {}) {
         model: {
           type: 'string',
           description:
-            'Model override. Omit to use the per-hand default: opencode=deepseek/deepseek-flash, agy=gemini-4-hydrogen-high, claude=sonnet, codex/gemini=their CLI defaults.',
+            'Model override. Omit to use the per-hand default: opencode=opencode-go/deepseek-v4.1-flash, agy=gemini-4-hydrogen-high, claude=sonnet, codex/gemini=their CLI defaults.',
         },
         agentMode: {
           type: 'boolean',
@@ -7383,9 +7313,9 @@ export function apply(ctx, config = {}) {
         async: {
           type: 'boolean',
           description:
-            'true = 派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话；默认 false 阻塞到它跑完。',
+            '默认 true：派完立刻返回 jobId；同一目标会话已有任务在跑时返回 QUEUED 和排队位置，跑完把结果投回本会话。显式传 false 才阻塞到它跑完。to=gemini 例外，默认同步。',
         },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 900); async jobs default to unlimited.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds. Sync runs (async:false) default to 900; async runs default to unlimited.' },
         sessionMode: {
           type: 'string',
           enum: ['auto', 'resume', 'new'],
@@ -7633,9 +7563,9 @@ export function apply(ctx, config = {}) {
       })
       }
 
-      // 异步：立刻返回 jobId，跑完把结果投回调用方会话。
-      // （async 这个参数之前只写在 schema 里、execute 里没有分支，2026-11-21 20:37 爸爸抓出来的。）
-      if (args?.async === true && ctx) {
+      // 默认异步：立刻返回 jobId，跑完把结果投回调用方会话（async:false 才走下面的同步 perform）。
+      // ctx 拿不到时不能起异步任务（没有投递目标），退回同步 perform。
+      if (isAsyncDispatch(args) && ctx) {
         const jobId = crypto.randomUUID()
         forcedDispatchId = jobId
         const job = {

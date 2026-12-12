@@ -7,7 +7,7 @@
 
 ## 0. 一句话总结
 
-这是一个 DSH 插件：`index.js` 一个 6836 行的 ESM 入口，注册 13 个工具和 17 个 `/dsh-hands/*` HTTP 端点；把本机 `agy`、`codex`、`claude`、`opencode`、`gemini-api` 五个 CLI 包成“手下”；用“目标会话队列 + 全局并发闸门 + 落盘异步状态 + 回传重试”管理异步派活；用 JSONL 日志、`hands-jobs/*.txt`、SSE 和 `client.js` 三列面板做观测。ACP 只是可选 overlay，默认关闭（`acpHands: []`），失败回退 CLI。
+这是一个 DSH 插件：`index.js` 一个 7303 行的 ESM 入口，注册 12 个工具和 17 个 `/dsh-hands/*` HTTP 端点；把本机 `agy`、`codex`、`claude`、`opencode`、`gemini-api` 五个 CLI 包成“手下”；用“目标会话队列 + 全局并发闸门 + 落盘异步状态 + 回传重试”管理异步派活；用 JSONL 日志、`hands-jobs/*.txt`、SSE 和 `client.js` 三列面板做观测。ACP 只是可选 overlay，默认关闭（`acpHands: []`），失败回退 CLI。
 
 ## 1. 版本与装载
 
@@ -88,9 +88,9 @@
 
 `writeAsyncState()` 会把 `asyncState.jobs` 按 `startedAt` 倒序裁到 200 条，并回写内存对象（`index.js:1172-1182`）。`hands-log.jsonl` 近似计数超过 `LOG_KEEP + 200` 才整体重写，只保留最近 1000 行（`index.js:2786-2791`）。
 
-## 3. 工具清单（实际 13 个）
+## 3. 工具清单（实际 12 个）
 
-任务描述里说 8 个，但当前工作树实际注册 13 个；除五个 `*_run`、`hands_run`、`hands_status`、`hands_wait` 之外，还有 agy 的会话管理/列表/agent 列表/模型列表，以及新建会话票据工具。
+任务描述里说 8 个，但当前工作树实际注册 12 个；除五个 `*_run`、`hands_run`、`hands_status` 之外，还有 agy 的会话管理/列表/agent 列表/模型列表，以及新建会话票据工具。
 
 | # | 工具 | 注册行 | 必填 | 主要参数 | 主要返回 |
 |---|---|---|---|---|---|
@@ -101,12 +101,11 @@
 | 5 | `agy_models` | `index.js:5240` | 无 | 无 | `{status, text}` |
 | 6 | `codex_run` | `index.js:5272` | `prompt` | `cwd, session, resumeLast, sandbox, model, async, timeoutSec, sessionMode, allowNewSession` | `status, response, sessionId, resumed, jobId, note, queue...` |
 | 7 | `hands_status` | `index.js:5500` | 无 | 无 | `{text}` |
-| 8 | `hands_wait` | `index.js:5539` | `jobId` | `timeoutMs` | `jobId, hand, status, finished, timedOut, waitedMs, ms, delivery, deliveryError, excerpt, queuePosition, queueLimit, queue` |
-| 9 | `claude_run` | `index.js:5615` | `prompt` | `cwd, session, model, permissionMode, async, timeoutSec, sessionMode, allowNewSession` | `status, response, sessionId, resumed, jobId, note, queue...` |
-| 10 | `opencode_run` | `index.js:5825` | `prompt` | `cwd, session, model, auto, async, timeoutSec, sessionMode, allowNewSession` | `status, response, sessionId, resumed, jobId, note, queue...` |
-| 11 | `gemini_run` | `index.js:6203` | `prompt` | `model, timeoutSec, async, agentMode, write` | `status, hand, response, exitCode, ms, agentMode, keySource, stderr, error, jobId, queue...` |
-| 12 | `issue_new_session_ticket` | `index.js:6499` | `name` | `hand`（或别名 `to`）、`cwd`、`reason` | `ticket, hand, cwd, name, reason, sessions[], hint` |
-| 13 | `hands_run` | `index.js:6555` | `to, prompt` | `cwd, session, write, model, agentMode, provider, async, timeoutSec, sessionMode, allowNewSession` | `status, hand, response, sessionId, resumed, jobId, note, queue...` |
+| 8 | `claude_run` | `index.js:5615` | `prompt` | `cwd, session, model, permissionMode, async, timeoutSec, sessionMode, allowNewSession` | `status, response, sessionId, resumed, jobId, note, queue...` |
+| 9 | `opencode_run` | `index.js:5825` | `prompt` | `cwd, session, model, auto, async, timeoutSec, sessionMode, allowNewSession` | `status, response, sessionId, resumed, jobId, note, queue...` |
+| 10 | `gemini_run` | `index.js:6203` | `prompt` | `model, timeoutSec, async, agentMode, write` | `status, hand, response, exitCode, ms, agentMode, keySource, stderr, error, jobId, queue...` |
+| 11 | `issue_new_session_ticket` | `index.js:6499` | `name` | `hand`（或别名 `to`）、`cwd`、`reason` | `ticket, hand, cwd, name, reason, sessions[], hint` |
+| 12 | `hands_run` | `index.js:6555` | `to, prompt` | `cwd, session, write, model, agentMode, provider, async, timeoutSec, sessionMode, allowNewSession` | `status, hand, response, sessionId, resumed, jobId, note, queue...` |
 
 ### 3.1 通用契约
 
@@ -121,7 +120,7 @@
   6. `finishDispatch(...)` 写 `phase=end` 和全文文件；
   7. 返回统一结构化结果。
 - 异步分支不会执行第 5-7 步，而是把 `perform` 交给 `startAsyncJob(...)`，立刻返回 `jobId`（见第 7 节）。
-- 所有工具返回前都会 `clean()` 掉 `undefined`；DSH 的 JSON schema 不接受 `type` 数组，`hands_wait` 的注释明确写了这一点（`index.js:5566`）。
+- 所有工具返回前都会 `clean()` 掉 `undefined`；DSH 的 JSON schema 不接受 `type` 数组，schema 里只用单类型。
 
 ### 3.2 五个 CLI 手下的真实命令
 
@@ -147,7 +146,6 @@
 - `opencode_run`：`auto:true` 才追加 `--auto`，同时把 `write` 记成 true（`index.js:5908`、`index.js:5962`）。`opencode` 是唯一在单独工具里直接接 ACP 的手下（`index.js:5928`），`hands_run` 里也可以按 `acpHands` 命中。
 - `gemini_run`：无状态、无会话、无工具、不能读写文件。`write:true` 抛 `GEMINI_WRITE_UNSUPPORTED`（`index.js:6078`）；`session` 非空也直接抛错（`index.js:6079`）。key 优先 `GEMINI_API_KEY`，其次 `~/.dsh/secrets/gemini-key.txt`（`index.js:939-961`）；stderr/stdout 都会用 key 做 `[REDACTED]` 替换（`index.js:6128-6129`）。
 - `hands_status`：顺序探测五家 `--version`，再报 gemini key 来源；只读探测，不跑真实任务（`index.js:5510-5531`）。
-- `hands_wait`：每 500ms 轮询 `asyncState.jobs[jobId]`，默认 10 分钟、最大 30 分钟；超时返回 `finished:false, timedOut:true`（`index.js:5580-5606`）。
 - `issue_new_session_ticket`：校验 hand 不是 gemini 这种无状态手，然后调 `issueSessionTicket(...)`（`index.js:6536-6549`）。
 - `hands_run`：统一入口。`to=gemini` 直接转 `executeGemini`（`index.js:6630-6632`）；其余四家走 `HANDS[to].build()`，并可在 `acpHands` 命中时先走 ACP、失败回退 CLI（`index.js:6670-6681`）。
 
@@ -276,7 +274,7 @@
 - 排队保护：入队时已核销，但出队前还会用 `assertSessionTicketWindow` 检查原始截止时间，防止排队把 10 分钟窗口拖没（`index.js:2182-2188`、`index.js:4885`、`index.js:6666`）。
 - 规划/执行两次 `resolveSession`：第一次默认核销票据；第二次传 `ticketApproved: Number.isFinite(ticketExpiresAt)` 和 `consumeTicket:false`，只复用已核销状态（`index.js:4881-4884`、`index.js:5360-5362`、`index.js:6662-6665`）。
 
-**当前实现的明显缺口**：`resolveSession` 读的是 `args.ticket`（`index.js:2099`），但 13 个工具的 `parameters` 里都没有 `ticket` 字段，而且大多 `additionalProperties:false`。因此 `issue_new_session_ticket` 返回的 ticket 在 schema 层面没有入口传回 `*_run`。是否 DSH 会放行 schema 之外的额外字段，本仓库无法确认；按当前 schema 直读，这个闭环是断的。
+**已闭合的缺口（2026-12-12 实测）**：`resolveSession` 读的是 `args.ticket`（`index.js:2099`），五个 `*_run` 与 `hands_run` 的 `parameters` 里现在都有 `ticket` 字段，`issue_new_session_ticket` 返回的票据可以直接传回，闭环成立（`acp/test-bugfixes.mjs` 里有 schema 断言）。历史版本曾缺这个字段，导致票据传不回去。
 
 另一个实际影响：在已有会话的目录里省略 `session`（无名一次性派活）会命中 `sameCwdOthers(index, '', cwd)`，把该目录所有会话都算作“其他会话”，又没有名字可签票据，于是被拒绝（`index.js:2095-2105`、`index.js:2141-2148`）。工具描述里“omit for a throwaway run”在空目录之外并不成立。
 

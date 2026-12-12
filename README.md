@@ -198,11 +198,14 @@ node acp/test-acp-map.mjs       # ACP update → 文本映射（含 replay 丢�
 node acp/test-cancel.mjs        # 进程树击杀
 ```
 
-## 异步派活（`async: true`）
+## 异步派活（默认异步，`async: false` 才阻塞）
 
-五个手下工具都能异步：传 `async: true` 就**立刻**返回 `{status:'RUNNING'|'QUEUED', jobId, sessionId, queuePosition}`，
-这一轮不用等；它跑完由插件把结果投回调用方会话（`agent.followup`，`source.kind = 'plugin:hands'`）。
+四个有状态手下（`agy_run` / `codex_run` / `claude_run` / `opencode_run`）和 `hands_run` **默认就是异步**：
+不传 `async` 就**立刻**返回 `{status:'RUNNING'|'QUEUED', jobId, sessionId, queuePosition}`，这一轮不用等；
+它跑完由插件把结果投回调用方会话（`agent.followup`，`source.kind = 'plugin:hands'`）。
 同一目标会话已有任务在跑时，新任务如实返回 `QUEUED` 和「前面还有 N 个」，不会假装开跑。
+只有显式传 `async: false` 才走老路径，阻塞到这一轮跑完再返回。
+`gemini_run` 例外：无状态摘要调用通常几十秒就完，保持默认同步，显式 `async: true` 才异步。
 
 ```
 我派活 ──▶ 立刻拿到 jobId ──▶ 我继续干别的
@@ -237,14 +240,14 @@ node acp/test-cancel.mjs        # 进程树击杀
 - **会话排队上限**：每个目标会话最多再排 3 个（`config.maxSessionQueue` 可调，1–16），
   第 4 个直接驳回：「该会话已有任务在跑，且排队已满」。`queuePosition` 是 1-based 的「前面还有几个」。
 - **全局并发闸门**：同时最多跑 3 个（`config.maxAsync` 可调，1–16），跨会话 FIFO。
-  进程是**排队之后才起**的，不是起了再挂起。同步调用不进入这个异步队列：它本身会阻塞当前调用到结束，
-  由调用方自己等待，不会在后台偷偷并发。派活返回值里带全局 `queue` 和会话队列水位。
+  进程是**排队之后才起**的，不是起了再挂起。显式 `async: false` 的同步调用不进入这个异步队列：
+  它本身会阻塞当前调用到结束，由调用方自己等待，不会在后台偷偷并发。派活返回值里带全局 `queue` 和会话队列水位。
 - **观测口**：`GET /dsh-hands/async?n=50` 一次看到在跑的（`live`）和落盘的（`persisted`），
   每条带 `status`（含 `QUEUED`）/ `queuePosition` / `queueLimit` / `sessionLockKey` /
   `delivery` / `deliveryError` / `deliveredAt` / `deliveryAttempts` / `nextRetryAt`。
   `/dsh-hands/log` 也单独返回 `queued`，历史轮次保留 QUEUED，不会混进 `running`。
-- **等某一个**：`hands_wait({jobId, timeoutMs})` 轮询落盘状态直到结束，返回 `status / ms / delivery / excerpt`；
-  超时返回 `finished:false`（默认 10 分钟，最长 30 分钟）。只在确实要等它才用，不然后台回传就够了。
+- **跑完自动回传**：派完就撤，插件会把结果投回本会话；不要主动轮询或等待。
+  确实需要同一个结果才能往下走时，调用时显式传 `async: false` 走同步路径。
 - **取消**：`POST /dsh-hands/cancel {id}` 先查正在跑的进程（`taskkill /T`），再查排队队列；
   排队中的任务会被从队列摘下、`perform` 不执行，回传如实写 `CANCELLED`（`cancelled: 'queued'`）。
 - 已知代价：正在跑的任务随进程一起没，只能标孤儿，不能续跑（ACP/CLI 都是子进程，没有断点）。

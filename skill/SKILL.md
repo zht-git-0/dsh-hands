@@ -2,8 +2,8 @@
 name: dsh-hands
 description: 把活派给别的 agent（claude / codex / agy / opencode / gemini）时读这个。核心设计：专业的事交给专业的人——调度方只拆活、派活、验收，不亲自下场写代码/查日志。包含异步派活的正确姿势（派完立刻返回、跑完自动回传）、五个手怎么选和各自的价格、任务书怎么写、以及验收子代理产出的四道关卡。只要你要调用 claude_run / codex_run / agy_run / opencode_run / gemini_run / hands_run，或者要「派活出去等结果」，就先读它。
 metadata:
-  version: "1.4.0"
-  date: "2026-11-23"
+  version: "1.5.0"
+  date: "2026-12-12"
 ---
 
 # dsh-hands
@@ -28,12 +28,12 @@ metadata:
 
 1. **首选 DSH 原生子代理**（`subagent`）：它本来就是异步的，跑完由运行时把完成通知投给我。
    子代理不继承我们这段对话，所以任务书必须**自包含**（目标、约束、要读哪些文件、怎么证明做完了）。
-2. **需要指定别家的模型或工具时**，用 dsh-hands 的 `*_run` 带 `async: true`：
+2. **需要指定别家的模型或工具时**，直接用 dsh-hands 的 `*_run`（**默认就是异步**，不用再写 `async: true`）：
    立刻拿到 `{status:'RUNNING'|'QUEUED', jobId, sessionId, queuePosition}`；同一目标会话已有任务在跑时，它会如实说「已排队，前面还有 N 个」，跑完自己把结果投回这间会话，把我叫起来。
 3. **两者可以叠**：子代理负责「起 claude 设计 → 交 opencode 实现 → 自己先验一遍」，
    调用方只收一条汇报。一次派活只有一条回传，不会把会话塞满。
 
-什么时候可以同步：任务小到几十秒（问一句、看一眼），或者我明确就是要等这个结果才能往下走。
+**派完就撤，结果自动回来；禁止主动轮询等待。** 确实要等同一个结果才能往下走，才显式传 `async: false` 走同步路径。
 
 ## 五个手怎么选
 
@@ -43,7 +43,7 @@ metadata:
 | `agy_run` | 写文案、出稿 | 便宜 | 用 `--mode` 控制 |
 | `codex_run` | 规划、代码审查 | 中 | sandbox 在**建会话时**定死，resume 改不了 |
 | `claude_run` | 架构设计、复杂推理 | **贵，一次至少 $0.05**（系统提示就两百 K） | **必须显式传 model**（如 `model: 'sonnet'`），不传会走 CLI 默认，可能直接上 opus |
-| `gemini_run` | 摘要、翻译、分类、审稿、批量润色、建议 | 低 | **无状态单次调用**：没有 session、没有工具、不能读写文件；`write:true` 会被拒绝 |
+| `gemini_run` | 摘要、翻译、分类、审稿、批量润色、建议 | 低 | **无状态单次调用**：没有 session、没有工具、不能读写文件；`write:true` 会被拒绝；默认同步（显式 `async:true` 才异步） |
 
 价格差三个数量级。日常干活走 opencode / agy；**架构设计/评审优先 codex**（便宜，够用），claude 只在真正需要长上下文推理时才上。摘要、翻译、分类这类无状态文本活走 gemini。
 
@@ -86,9 +86,11 @@ agy 默认走官方（免费的 gemini-3.8-flash）。要切第三方（如 znbc
 - 一个项目并行两条线时才用两个名字区分（`fatal-lock UI` / `fatal-lock 存档`）。
 - 别用「任务1/任务2」这种一次性名字——等于每次新开会话，上下文全丢。
 
-## hands_run 的异步是真的异步（2.6.3 起）
+## 派活默认异步（2.6.33 起）
 
-- `async: true` → 立刻返回 `{status:'RUNNING'|'QUEUED', jobId, queuePosition}`，**这一轮不被钉住**；同一目标会话串行，跑完由插件把结果投回当前会话。
+- **不传 `async` = 异步**：立刻返回 `{status:'RUNNING'|'QUEUED', jobId, queuePosition}`，**这一轮不被钉住**；同一目标会话串行，跑完由插件把结果投回当前会话。
+- **显式 `async: false` 才阻塞**；老调用要同步就加这一句，别再用已删除的等待工具。
+- **`gemini_run` 例外**：无状态摘要调用保持默认同步，显式 `async: true` 才异步（它不占会话锁，也没有会话可串行）。
 - 异步任务默认**不限时**（`timeoutSec` 传 0）；要限时就在调用时显式传秒数。
 - 投递依赖「调用方 DSH 会话 id」：job 里拿不到 id 时会标 `no-agent`，任务本身可能已经跑完，去 `~/.dsh/hands-async.json` 或 `GET /dsh-hands/async` 看 `delivery` / `deliveryError`。
 - 老会话里工具实例不会热更：插件发版后要重启 DSH 或新开会话，异步修复才生效。
@@ -120,7 +122,7 @@ agy 默认走官方（免费的 gemini-3.8-flash）。要切第三方（如 znbc
 
 - 异步活全局同时最多跑 3 个（`config.maxAsync` 可调）；同一目标会话最多再排 3 个（`config.maxSessionQueue` 可调），
   第 4 个驳回。锁键是 `hand + conversationId`，新会话退回 `hand + session 名 + 规范化 cwd`。进程是排队之后才起的。
-- 同步调用不进异步队列：它本身会阻塞当前调用到结束，由调用方自己等待，不会在后台偷偷并发。
+- 显式 `async: false` 的同步调用不进异步队列：它本身会阻塞当前调用到结束，不会在后台偷偷并发。
 - `QUEUED` 不是 RUNNING；`queuePosition` 表示前面还有几个。取消前一个后，队首自动接棒。
 - `GET /dsh-hands/async?n=50` 一次看到在跑的（`live`）和落盘的（`persisted`），
   每条带 `delivery` / `deliveryError` / `deliveredAt` —— 排查「投没投出去、是不是孤儿」看这里，不用翻日志。
@@ -146,5 +148,5 @@ agy 默认走官方（免费的 gemini-3.8-flash）。要切第三方（如 znbc
 
 ## 收尾
 
-派出去的活，我必须在合理时间内给用户一个说法：成了、没成、卡在哪。
-长时间没动静要主动查 `/dsh-hands/async`，别让活烂在队列里。
+派出去的活，跑完会自动回传，不需要我守着。**禁止主动轮询等待**（等待工具已删除，也别自己写等待循环）。
+只有在排障/对账时才看 `/dsh-hands/async`（`delivery` / `deliveryError` / 孤儿任务），它不是等待手段。

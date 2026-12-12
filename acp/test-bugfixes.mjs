@@ -58,6 +58,7 @@ try {
       assert.equal(tool.parameters.properties.ticket?.type, 'string', `${name}.ticket 是 string`)
       assert.match(tool.parameters.properties.ticket.description, /issue_new_session_ticket/)
       assert.equal(tool.parameters.additionalProperties, false, `${name} 仍保持 additionalProperties:false`)
+      assert.match(tool.parameters.properties.async.description, /默认 true/, `${name}.async 默认异步`)
     }
 
     const cwd = path.join(tmpHome, 'work')
@@ -133,7 +134,7 @@ try {
     }
     mod.apply(ctx, { codexBin: fakeCmd, skipPermissions: false })
     const result = await tools.get('hands_run').execute(
-      { to: 'codex', prompt: 'hello model', model: 'gpt-test' },
+      { to: 'codex', prompt: 'hello model', model: 'gpt-test', async: false },
       ctx,
     )
     const argvLine = fs.readFileSync(fakeArgvFile, 'utf8').trim()

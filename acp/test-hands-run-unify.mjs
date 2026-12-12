@@ -70,20 +70,20 @@ try {
 
   // ── 1) write:true：五家映射 + 默认 model ────────────────────────────────
   {
-    const opencode = await hands.execute({ to: 'opencode', prompt: 'p-opencode', write: true }, ctx)
+    const opencode = await hands.execute({ to: 'opencode', prompt: 'p-opencode', write: true, async: false }, ctx)
     assert.equal(opencode.status, 'OK', JSON.stringify(opencode))
     assert.match(argvOf('opencode'), /--auto/)
-    assert.match(argvOf('opencode'), /--model deepseek\/deepseek-flash/)
+    assert.match(argvOf('opencode'), /--model opencode-go\/deepseek-v4\.1-flash/)
     assert.deepEqual(opencode.effective, {
       hand: 'opencode',
-      model: 'deepseek/deepseek-flash',
+      model: 'opencode-go/deepseek-v4.1-flash',
       write: true,
       readOnly: false,
       provider: '',
     })
     assert.deepEqual(opencode.ignoredOptions, [])
 
-    const agy = await hands.execute({ to: 'agy', prompt: 'p-agy', write: true }, ctx)
+    const agy = await hands.execute({ to: 'agy', prompt: 'p-agy', write: true, async: false }, ctx)
     assert.equal(agy.status, 'OK', JSON.stringify(agy))
     assert.match(argvOf('agy'), /--mode accept-edits/)
     assert.doesNotMatch(argvOf('agy'), /--dangerously-skip-permissions/)
@@ -97,7 +97,7 @@ try {
     })
 
     const claude = await hands.execute(
-      { to: 'claude', prompt: 'p-claude', write: true, provider: 'znbcode', agentMode: true },
+      { to: 'claude', prompt: 'p-claude', write: true, provider: 'znbcode', agentMode: true, async: false },
       ctx,
     )
     assert.equal(claude.status, 'OK', JSON.stringify(claude))
@@ -112,7 +112,7 @@ try {
     })
     assert.deepEqual(claude.ignoredOptions, ['provider', 'agentMode'])
 
-    const codex = await hands.execute({ to: 'codex', prompt: 'p-codex', write: true }, ctx)
+    const codex = await hands.execute({ to: 'codex', prompt: 'p-codex', write: true, async: false }, ctx)
     assert.equal(codex.status, 'OK', JSON.stringify(codex))
     assert.match(argvOf('codex'), /-s workspace-write/)
     assert.doesNotMatch(argvOf('codex'), /-m/)
@@ -134,23 +134,23 @@ try {
 
   // ── 2) readOnly:true：落到各自只读形态 ─────────────────────────────────
   {
-    const opencode = await hands.execute({ to: 'opencode', prompt: 'r-opencode', readOnly: true }, ctx)
+    const opencode = await hands.execute({ to: 'opencode', prompt: 'r-opencode', readOnly: true, async: false }, ctx)
     assert.equal(opencode.status, 'OK', JSON.stringify(opencode))
     assert.doesNotMatch(argvOf('opencode'), /--auto/)
     assert.equal(opencode.effective.readOnly, true)
     assert.equal(opencode.effective.write, false)
 
-    const agy = await hands.execute({ to: 'agy', prompt: 'r-agy', readOnly: true }, ctx)
+    const agy = await hands.execute({ to: 'agy', prompt: 'r-agy', readOnly: true, async: false }, ctx)
     assert.equal(agy.status, 'OK', JSON.stringify(agy))
     assert.match(argvOf('agy'), /--mode plan/)
     assert.doesNotMatch(argvOf('agy'), /--dangerously-skip-permissions/)
     assert.equal(agy.effective.readOnly, true)
 
-    const claude = await hands.execute({ to: 'claude', prompt: 'r-claude', readOnly: true }, ctx)
+    const claude = await hands.execute({ to: 'claude', prompt: 'r-claude', readOnly: true, async: false }, ctx)
     assert.equal(claude.status, 'OK', JSON.stringify(claude))
     assert.match(argvOf('claude'), /--permission-mode plan/)
 
-    const codex = await hands.execute({ to: 'codex', prompt: 'r-codex', readOnly: true }, ctx)
+    const codex = await hands.execute({ to: 'codex', prompt: 'r-codex', readOnly: true, async: false }, ctx)
     assert.equal(codex.status, 'OK', JSON.stringify(codex))
     assert.match(argvOf('codex'), /-s read-only/)
 
@@ -172,7 +172,7 @@ try {
 
   // ── 4) 旧式直接调 opencode_run({auto:true}) 不受影响 ─────────────────────
   {
-    const legacy = await tools.get('opencode_run').execute({ prompt: 'legacy', auto: true }, ctx)
+    const legacy = await tools.get('opencode_run').execute({ prompt: 'legacy', auto: true, async: false }, ctx)
     assert.equal(legacy.status, 'OK', JSON.stringify(legacy))
     assert.match(argvOf('opencode'), /--auto/)
     console.log('4) 旧式 opencode_run({auto:true}) ok')
