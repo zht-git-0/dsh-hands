@@ -63,9 +63,9 @@ agy_run(prompt="写一支 60 秒口播稿…", cwd="…", session="deepseek 限�
 
 同一 `session` 名字会一直续同一个会话，适合反复改稿。
 
-- agy 的模型用 `agy_models` 查 id（如 `gemini-helium-medium` / `gemini-helium-high` / `gemini-helium-xhigh`）。
-- 官方账号不传 `model` 时走 agy CLI 自己的 `/model` 设置（当前 Gemini Helium Medium）；也可以显式传 `model: "gemini-helium-medium"`（日常）、`"gemini-helium-high"`（重活）、`"gemini-helium-xhigh"`（最难）。
-- `hands_run` 的 agy 默认是 `gemini-helium-medium`。
+- agy 的模型用 `agy_models` 查 id（如 `gemini-4-hydrogen-medium` / `gemini-4-hydrogen-high` / `gemini-4-hydrogen-xhigh`）。
+- 官方账号不传 `model` 时走 agy CLI 自己的 `/model` 设置（当前 Gemini Hydrogen Medium）；也可以显式传 `model: "gemini-4-hydrogen-medium"`（日常）、`"gemini-4-hydrogen-high"`（重活）、`"gemini-4-hydrogen-xhigh"`（最难）。
+- `hands_run` 的 agy 默认是 `gemini-4-hydrogen-medium`。
 
 **架构规划找 claude**
 

@@ -982,7 +982,7 @@ export function applyModelArg(hand, argv, model) {
 // hands_run 的统一参数层：只在这里吃掉五家的差异，不改各 *_run 的原始参数。
 export const HANDS_RUN_DEFAULT_MODELS = Object.freeze({
   opencode: 'opencode-go/deepseek-v4.1-flash',
-  agy: 'gemini-helium-medium',
+  agy: 'gemini-4-hydrogen-medium',
   claude: 'sonnet',
   codex: '',
   gemini: '',
@@ -7298,7 +7298,7 @@ export function apply(ctx, config = {}) {
         model: {
           type: 'string',
           description:
-            'Model override. Omit to use the per-hand default: opencode=opencode-go/deepseek-v4.1-flash, agy=gemini-helium-medium, claude=sonnet, codex/gemini=their CLI defaults.',
+            'Model override. Omit to use the per-hand default: opencode=opencode-go/deepseek-v4.1-flash, agy=gemini-4-hydrogen-medium, claude=sonnet, codex/gemini=their CLI defaults.',
         },
         agentMode: {
           type: 'boolean',

@@ -87,10 +87,10 @@ try {
     assert.equal(agy.status, 'OK', JSON.stringify(agy))
     assert.match(argvOf('agy'), /--mode accept-edits/)
     assert.doesNotMatch(argvOf('agy'), /--dangerously-skip-permissions/)
-    assert.match(argvOf('agy'), /--model gemini-helium-medium/)
+    assert.match(argvOf('agy'), /--model gemini-4-hydrogen-medium/)
     assert.deepEqual(agy.effective, {
       hand: 'agy',
-      model: 'gemini-helium-medium',
+      model: 'gemini-4-hydrogen-medium',
       write: true,
       readOnly: false,
       provider: 'official',

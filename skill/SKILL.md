@@ -25,7 +25,7 @@ metadata:
 | 手 | 干什么 | 现状 / 要点 |
 |---|---|---|
 | `claude_run` | **写代码、改文件、跑测试、设计/评审（首选）** | settings.json 走 zen/go 的 `deepseek-v4.1-flash[1m]`（经本地 billion-context）→ **model 可省**；改文件/跑命令传 `permissionMode:"auto"`（默认 `plan` 只读）；`cwd` 必传 |
-| `agy_run` | **文案、写画面、直接改文件** | 默认官方账号 = Gemini Helium Medium（见下表）；`mode:"accept-edits"` 写文件（`auto` 在 Windows 降级）；啰嗦，任务书要写死最小 diff |
+| `agy_run` | **文案、写画面、直接改文件** | 默认官方账号 = Gemini Hydrogen Medium（见下表）；`mode:"accept-edits"` 写文件（`auto` 在 Windows 降级）；啰嗦，任务书要写死最小 diff |
 | `codex_run` | 规划、独立审查、算 | `sandbox` 按会话定（默认 `read-only`）；resume 必须带原 sandbox 参数；`~/.local/bin/codex.cmd` shim 别删 |
 | `gemini_run` | 摘要、翻译、分类、润色 | 无状态、无工具、不能读文件；`write:true` 被拒；key 来自 `~/.dsh/secrets/gemini-key.txt` |
 | `opencode_run` | **2026-12-16 17:49 起停用** | 爸爸改派 claude；旧账：不传 model 会走官方钱包（`Insufficient Balance`），shell 没 git。别再派 |
@@ -44,17 +44,17 @@ metadata:
 
 - `provider`：不传/`official` = 官方 Google 账号；`"znbcode"` = 中转站（**要 8791 过滤代理在跑**；`hands-providers.json` 里的 znbcode 还写着旧 `Gemini 4 Neon (XHigh)`，别默认用）。
 - `mode`：`plan` 只读 / `accept-edits` 写文件 / `auto` 写文件 + 跑命令（**Windows 上 `auto` 会降级**，按 accept-edits 走）。
-- `model`：id 用 `agy_models` 查（`gemini-helium-{medium,high,xhigh,low}`、`gemini-4-neon-*` 等）。**不传 = 不加 `--model`，吃 agy CLI 自己的设置**（`~/.gemini/antigravity-cli/settings.json`，2026-12-19 已设 Gemini Helium Medium）。`agent` 是预设名不是 `auto`，没自定义预设别传；默认带 `--dangerously-skip-permissions`。
+- `model`：id 用 `agy_models` 查（`gemini-4-hydrogen-{medium,high,xhigh,low}`、`gemini-4-neon-*` 等）。**不传 = 不加 `--model`，吃 agy CLI 自己的设置**（`~/.gemini/antigravity-cli/settings.json`，2026-12-20 已设 Gemini Hydrogen Medium）。`agent` 是预设名不是 `auto`，没自定义预设别传；默认带 `--dangerously-skip-permissions`。
 
 | 档位 | 传 `model` | AA 智能分 | 价格 In/Out（每 M tok） | 每任务 / 用时 / 输出 | 什么时候用 |
 |---|---|---|---|---|---|
-| 日常（默认） | `gemini-helium-medium` | 55（#11/62） | $1.50 / $7.50 | $3.80 / 11.0 min / 166k tok，首字 25.22s | 文案、改画面、直接改文件、小修 |
-| 重活 | `gemini-helium-high` / `-xhigh` | 同家族（effort 更高） | 同价 | 更慢 | 多文件、难 bug、一次要成 |
-| 最难兜底 | `gemini-4-neon-xhigh` | 59（#3/62） | $3 / $15 | $7.52 / 21.5 min / 158k tok，首字 53.21s | Helium 试过不行才上（贵一倍、慢约一倍） |
-| 不用 | `gemini-4-carbon-*` / `gemini-4-hydrogen-*` | 55 / 50 | $4/$20；$1.50/$7.50 | $8.80/26.8min；$3.61/15.0min | 同分或更低、更贵或更慢，已被 Helium 替代 |
+| 日常（默认） | `gemini-4-hydrogen-medium` | 50 | $1.50 / $7.50 | $3.61 / 15.0 min | 文案、改画面、直接改文件、小修 |
+| 重活 | `gemini-4-hydrogen-high` / `-xhigh` | 同家族（effort 更高） | 同价 | 更慢 | 多文件、难 bug、一次要成 |
+| 最难兜底 | `gemini-4-neon-xhigh` | 59（#3/62） | $3 / $15 | $7.52 / 21.5 min / 158k tok，首字 53.21s | Hydrogen 试过不行才上（贵一倍、慢约一倍） |
+| 不用 | `gemini-4-carbon-*` / `gemini-helium-*` | 55 / 55 | $4/$20；$1.50/$7.50 | $8.80/26.8min；$3.80/11.0min | 已被 Hydrogen 替代 |
 
 - 数据：Artificial Analysis（2026-12-19 抓取）。**Helium 很啰嗦**（输出量 #55/62）：任务书必须写死「只改哪些文件、最小 diff、不顺手重构/加注释/加测试、报告 ≤N 行」，否则会顺手改一堆。
-- `hands_run(to:"agy")` 默认 `gemini-helium-medium`（2026-12-19 改）；显式指定走 `agy_run`。
+- `hands_run(to:"agy")` 默认 `gemini-4-hydrogen-medium`（2026-12-20 改）；显式指定走 `agy_run`。
 - 实测（2026-12-19）：`agy_run` 不传 model、官方、resume 旧会话 → 回「在。当前模型：Gemini Helium，effort 档位：Medium。」
 
 ### codex_run
